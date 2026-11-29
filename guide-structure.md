@@ -183,6 +183,13 @@ Depois do login, o browser recebe o cookie de sessão. O middleware `RequireSess
 Os handlers leem o usuário com `session.UserFrom(r.Context())`. Se não houver usuário (uma rota ligada sem o middleware, por engano),
 respondem `401` e **não chamam o service**: falham fechados.
 
+**Uma tabela declara todas as rotas.** Cada rota é uma linha `(padrão, protegida?)` e o `server.New` registra **a partir da tabela**:
+não existe como adicionar uma rota sem dizer, na mesma linha, se ela exige sessão. O teste percorre a mesma tabela (toda rota protegida
+responde `401` sem cookie), então esquecer a proteção de uma nova rota `/api/...` **quebra o teste**.
+
+**O CORS não é autenticação.** É uma regra do **browser**; o `curl` e qualquer script a ignoram. Ele só decide se o JavaScript de outro
+site consegue **ler** uma resposta. Quem protege os dados é a sessão.
+
 A chave do `context` é um **tipo privado** do pacote `session` (`type ctxKey struct{}`): nenhum outro código consegue gravar ou
 sobrescrever o usuário com a mesma chave.
 
@@ -210,12 +217,15 @@ nem estado no servidor.
 
 Qualquer entrada ruim devolve "inválido", **nunca pânico**. `Issue` recusa id vazio ou absurdamente grande (> 256 bytes).
 
-Atributos do cookie: `HttpOnly` (o JavaScript da página não o lê), `SameSite=Lax`, `Path=/`, validade de **7 dias**. Sem `Secure`,
-porque o servidor local fala HTTP.
+Atributos do cookie: `HttpOnly` (o JavaScript da página não o lê), `SameSite=Lax`, `Path=/`, validade de **7 dias** e `Secure`
+**ligado automaticamente** quando `SPOTIFY_REDIRECT_URI` começa com `https://` (campo calculado `SecureCookies`, seção 8). Com HTTP
+local fica desligado. Ligar sozinho evita a falha silenciosa de esquecer o `Secure` em produção. O mesmo vale para os cookies do login
+(`sgotify_state`, `sgotify_verifier`).
 
 | Rota | Sessão |
 |---|---|
 | `/health`, `/login`, `/callback` | **não exigem** (`/login` e `/callback` são como se ganha a sessão) |
+| `POST /logout` | **não exige** (precisa limpar também um cookie vencido ou adulterado) |
 | `/api/now-playing`, `/api/top-week`, `/api/calendar` | **exigem** |
 | Preflight `OPTIONS` | **não exige** (o browser o envia sem cookies) |
 
@@ -225,7 +235,24 @@ Os dois `401` que o front pode receber, ambos com `login_url`:
 - `{"error":"not logged in to Spotify","login_url":"/login"}`: sessão ok, mas **não há token do Spotify** daquele usuário.
 
 Sobre o `SESSION_SECRET`: **≥ 32 bytes**, aleatório (`openssl rand -base64 32`). Quem o conhecer se passa por **qualquer** usuário.
-Trocar o valor invalida todas as sessões (é a única forma de "deslogar todo mundo", já que não há `/logout`).
+Trocar o valor invalida todas as sessões (deslogar **todo mundo** de uma vez).
+
+### Logout
+
+`POST /logout` encerra a sessão **deste browser**: responde `204` (sem corpo) com um `Set-Cookie` que apaga o `sgotify_session`
+(mesmo nome e mesmo `Path`, `MaxAge` negativo, e os mesmos `HttpOnly`/`SameSite`/`Secure` do cookie original, porque o browser só
+reconhece como "o mesmo cookie" se nome e `Path` baterem).
+
+- **Só `POST`.** Um `GET` poderia ser disparado por qualquer página (uma imagem ou um link bastam) e deslogar a pessoa sem ela pedir.
+  Um `POST` de outro site ainda poderia deslogar alguém (impacto baixo: a pessoa só precisa entrar de novo); evitar isso por completo
+  exigiria um token anti-CSRF ou conferir o header `Origin`, e fica como estudo futuro.
+- **Não exige sessão** (`protegida = false` na tabela de rotas, de propósito): precisa funcionar também com um cookie vencido ou
+  adulterado, que é justamente quando a pessoa quer limpar o browser. É idempotente: chamar duas vezes dá `204` nas duas.
+- **Limite honesto:** a sessão é **sem estado** (não há tabela de sessões), então o logout só **apaga a cópia do cookie naquele
+  browser**. Um cookie roubado antes continuaria valendo até vencer (7 dias). Revogar de verdade exigiria estado no servidor (por
+  exemplo, um instante "sessões válidas a partir de", por usuário, conferido a cada requisição): fica como estudo futuro.
+- **Não apaga os tokens do Spotify** nem para o coletor: o histórico dessa pessoa continua sendo copiado, e logar de novo devolve a
+  sessão. Apagar a conta ou revogar o acesso é outra coisa (continua fora do escopo).
 
 ---
 
@@ -236,7 +263,7 @@ as respostas a não ser que o backend envie os headers de CORS. Fica em um middl
 
 - `Access-Control-Allow-Origin` = a origem configurada (`CORS_ALLOWED_ORIGIN`). **Nunca `*`.**
 - `Access-Control-Allow-Credentials: true`: necessário para o browser enviar o cookie de sessão. Só funciona com origem **explícita**.
-- `Vary: Origin`, `Allow-Methods: GET, OPTIONS`, `Allow-Headers: Content-Type`.
+- `Vary: Origin`, `Allow-Methods: GET, POST, OPTIONS` (o `POST` é do `/logout`), `Allow-Headers: Content-Type`.
 - **Preflight** (`OPTIONS`): `204`, sem corpo, **sem chamar o handler**. O CORS envolve o mux porque o mux só registra `GET` (um
   `OPTIONS` cairia em `405`).
 - O `401` também leva os headers de CORS: sem isso, o front não conseguiria **ler** o `401` para mandar o usuário ao `/login`.
@@ -246,20 +273,27 @@ No front: `fetch(url, { credentials: "include" })`.
 `localhost` e `127.0.0.1` são origens (e sites) **diferentes** para o browser: use o mesmo nome no front, no `CORS_ALLOWED_ORIGIN` e no
 `FRONTEND_URL`.
 
-Ordem das camadas, de fora para dentro: `Logger → CORS → mux → (sessão, só em /api/*) → handler`. O `Logger` registra método,
-caminho, status e duração, e **nunca a query string** (no `/callback` ela traz o `code` do OAuth).
+Ordem das camadas, de fora para dentro: `Logger → SecurityHeaders → CORS → mux → (sessão, só em /api/*) → handler`. O `Logger`
+registra método, caminho, status e duração, e **nunca a query string** (no `/callback` ela traz o `code` do OAuth).
+
+`SecurityHeaders` põe em **toda** resposta (inclusive `401`, `404`, `405` e o preflight) `X-Content-Type-Options: nosniff` e
+`Cache-Control: no-store`: os dados são pessoais e dinâmicos, e nem o browser nem um intermediário devem guardá-los.
+
+**Destino de redirect fixo:** o `/callback` redireciona sempre para `FRONTEND_URL` (da configuração). Nenhum parâmetro do browser
+(`?next=`, `?redirect=`...) escolhe o destino, para o sistema não virar um *open redirect*.
 
 ---
 
 ## 7. Rotas e formatos
 
-Só existem estas 6 rotas. Não há `GET /`; outro método na mesma URL dá `405` (a sintaxe `"GET /caminho"` do Go 1.22+ cuida disso).
+Só existem estas 7 rotas. Não há `GET /`; outro método na mesma URL dá `405` (a sintaxe `"GET /caminho"` do Go 1.22+ cuida disso).
 
 | Rota | O que faz | Camadas |
 |---|---|---|
 | `GET /health` | Servidor vivo | handlers/health |
 | `GET /login` | Inicia o OAuth | handlers/auth → spotify/auth |
 | `GET /callback` | Conclui o login, descobre a conta, grava o token dela, emite a sessão, redireciona ao front | handlers/auth → spotify (auth, me), storage, session |
+| `POST /logout` | Encerra a sessão **deste browser** (apaga o cookie); não toca nos tokens do Spotify | handlers/auth → session |
 | `GET /api/now-playing` | Música atual (ou `{"playing": false}`) | handler → service/nowplaying → spotify/player |
 | `GET /api/top-week?limit=10` | Top músicas dos últimos 7 dias | handler → service/top → storage |
 | `GET /api/calendar?month=2026-11` | Para cada dia do mês: música mais ouvida + capa | handler → service/calendar → storage |
@@ -273,6 +307,7 @@ cliente mandar `?user=...`, é ignorado.
 | `/api/top-week?limit=10` | `{"tracks":[{"track","artist","image","plays"}]}`; `limit` padrão 10, máximo 50 | `400` se `limit` não for inteiro de 1 a 50; `500` se o banco falhar |
 | `/api/calendar?month=2026-11` | `{"month":"2026-11","days":[{"date","track","artist","image","plays"}]}`; dias sem plays **não aparecem**; sem `month`, vale o mês atual no fuso configurado | `400` se `month` não for `AAAA-MM`; `500` se o banco falhar |
 | `/callback` | `302` para `FRONTEND_URL` | `400` (login cancelado, cookies/state/code inválidos), `502` (Spotify falhou), `500`; texto simples |
+| `POST /logout` | `204` sem corpo, com `Set-Cookie` que apaga a sessão (também com cookie vencido ou adulterado) | `405` se não for `POST` |
 
 Corpos de erro da API: `{"error":"..."}`. Detalhes internos vão só para o log. Listas vazias saem como `[]`, nunca `null`. IDs internos
 (ex.: `track_id`) não vazam nas respostas.
@@ -301,6 +336,9 @@ o programa **não sobe**, com uma mensagem que cita o nome da variável (e nunca
 | `CORS_ALLOWED_ORIGIN` | não | `http://127.0.0.1:5173` | Origem permitida pelo CORS |
 | `TIMEZONE` | não | `America/Sao_Paulo` | Fuso que define "em que dia" uma música foi ouvida |
 | `COLLECT_INTERVAL_MINUTES` | não | `20` | Intervalo do coletor (> 0: `time.NewTicker` entra em pânico com 0) |
+
+**Calculado (não é variável):** `Config.SecureCookies` é `true` quando o esquema de `SPOTIFY_REDIRECT_URI` é `https`. É ele que liga o
+atributo `Secure` dos cookies (sessão e login), para não depender de alguém lembrar.
 
 **Não existe variável que diga quem pode usar o sistema.** Configuração descreve **o servidor** (onde está o banco, qual porta, qual
 segredo), não **as pessoas**. Quem entra é qualquer conta que o Spotify autorizar (seção 14).
@@ -339,7 +377,7 @@ sgotify/
     │   ├── storage.go              Play, interface Store, ErrEmptyUserID
     │   └── playstore.go            implementa Store
     ├── session/
-    │   └── session.go              Issue / UserID (cookie) + WithUser / UserFrom (context)
+    │   └── session.go              Issue / UserID / Clear (cookie) + WithUser / UserFrom (context)
     ├── server/
     │   ├── server.go               rotas (mux) + sessão em /api/*
     │   └── middleware.go           CORS, Logger, RequireSession
@@ -553,10 +591,11 @@ testado com um Spotify falso.
 | Quem pode usar | **Qualquer conta Spotify.** Não há lista no código nem no `.env` |
 | Limite do Spotify | Em modo de desenvolvimento, o Spotify só deixa autorizar contas cadastradas no dashboard (*User Management*), até um máximo que ele define e muda com o tempo: **confira na documentação do Spotify**. Abrir a todos exige pedir extensão de cota ao Spotify |
 | Sem senha própria | A identidade é o login do Spotify |
-| Sem `/logout` | Não há rota para encerrar uma sessão. Ela expira em 7 dias; trocar o `SESSION_SECRET` desloga todos |
+| Logout só do browser | `POST /logout` apaga o cookie **daquele browser**. Como a sessão é sem estado, um cookie roubado antes continua valendo até vencer (7 dias); revogar de verdade exige estado no servidor. Trocar o `SESSION_SECRET` desloga todos |
 | Sem apagar conta | Não há rota para alguém apagar os próprios dados ou revogar o token pelo sgotify; só manualmente no banco (`DELETE ... WHERE spotify_user_id = ...`) |
-| `/login` aberto | Qualquer um que alcance o servidor pode iniciar o fluxo. Não há limite de requisições (rate limiting) |
-| Cookie sem `Secure` | O servidor local fala HTTP. **Atrás de HTTPS, ligue `Secure`** (sessão e cookies do login). Front e API em domínios **diferentes** exigiriam `SameSite=None; Secure` |
+| `/login` aberto | Qualquer um que alcance o servidor pode iniciar o fluxo. Não há limite de requisições em `/login` e `/callback` (o `/callback` só chama o Spotify se o `state` do cookie bater, o que limita o custo) |
+| Cota do Spotify compartilhada | Pelo que sei, o limite de uso do Spotify é **por aplicativo**, não por pessoa: um usuário abusivo pode esgotar a cota de todos. Mitigação planejada (etapa 8): limite por usuário nas rotas `/api` (`429`) e cache curto do now-playing. **Confirme o modelo de limite na documentação do Spotify** |
+| Cookie `Secure` | Liga **sozinho** quando `SPOTIFY_REDIRECT_URI` é `https://`; com HTTP local fica desligado. Front e API em domínios **diferentes** exigiriam `SameSite=None; Secure` |
 | Rede | Não exponha o servidor na internet sem HTTPS, rate limiting e revisar esta lista |
 | Token em texto no banco | Aceitável com banco local; criptografar é trabalho futuro |
 | Token revogado | Se alguém revoga o app no Spotify, o coletor registra o erro desse usuário a cada rodada (sem afetar os outros) até ele logar de novo |

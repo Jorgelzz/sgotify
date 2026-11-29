@@ -254,3 +254,69 @@ func TestLoadWithoutDotEnvFileAndEnvironmentFails(t *testing.T) {
 		t.Errorf("o erro deveria citar SPOTIFY_CLIENT_ID, veio: %v", err)
 	}
 }
+
+// ------------------------------------------------------------- SecureCookies
+
+// SecureCookies é CALCULADO a partir do SPOTIFY_REDIRECT_URI: https liga o
+// atributo Secure dos cookies sozinho (esquecer de ligar em produção seria uma
+// falha silenciosa); http local deixa desligado.
+func TestLoadSecureCookies(t *testing.T) {
+	tests := []struct {
+		name        string
+		redirectURI string // "" = variável ausente (usa o padrão http://127.0.0.1...)
+		want        bool
+	}{
+		{"padrão (http local)", "", false},
+		{"http explícito", "http://127.0.0.1:8080/callback", false},
+		{"https liga o Secure", "https://sgotify.example.com/callback", true},
+		{"esquema em maiúsculas", "HTTPS://sgotify.example.com/callback", true},
+		{"https com porta", "https://sgotify.example.com:8443/callback", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setValidEnv(t)
+			if tt.redirectURI != "" {
+				t.Setenv("SPOTIFY_REDIRECT_URI", tt.redirectURI)
+			}
+
+			cfg, err := Load()
+			if err != nil {
+				t.Fatalf("Load() devolveu erro: %v", err)
+			}
+
+			if cfg.SecureCookies != tt.want {
+				t.Errorf("SecureCookies = %v, esperado %v (redirect %q)", cfg.SecureCookies, tt.want, tt.redirectURI)
+			}
+		})
+	}
+}
+
+// O SPOTIFY_REDIRECT_URI precisa ser uma URL ABSOLUTA http(s). Uma URL torta
+// nunca bateria com a cadastrada no dashboard do Spotify, e pior: o cálculo do
+// Secure ficaria errado sem ninguém notar. Melhor recusar na partida.
+func TestLoadInvalidRedirectURI(t *testing.T) {
+	tests := []string{
+		"://sem-esquema",
+		"127.0.0.1:8080/callback", // faltou o http://
+		"/callback",               // relativa
+		"callback",
+		"ftp://example.com/callback", // esquema que não é http(s)
+		"http://",                    // sem host
+		"https:///callback",
+	}
+	for _, value := range tests {
+		t.Run(value, func(t *testing.T) {
+			setValidEnv(t)
+			t.Setenv("SPOTIFY_REDIRECT_URI", value)
+
+			_, err := Load()
+
+			if err == nil {
+				t.Fatalf("SPOTIFY_REDIRECT_URI=%q deveria ser recusado", value)
+			}
+			if !strings.Contains(err.Error(), "SPOTIFY_REDIRECT_URI") {
+				t.Errorf("o erro deveria citar SPOTIFY_REDIRECT_URI, veio: %v", err)
+			}
+		})
+	}
+}

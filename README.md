@@ -73,7 +73,8 @@ Regras de estudo:
   (Quem limita, enquanto o app estiver em modo de desenvolvimento, é o **próprio Spotify**: veja as limitações abaixo.)
 - **Ver os dados de outra pessoa.** Não existe rota, parâmetro ou perfil público para isso.
 - **Usuário e senha próprios.** A identidade vem do login do Spotify.
-- **Encerrar uma sessão** (`/logout`) **ou apagar a conta pela API.** A sessão expira sozinha em 7 dias.
+- **Apagar a conta ou revogar o acesso pela API.** O `POST /logout` só encerra a sessão **daquele browser** (apaga o cookie); os tokens
+  e o histórico continuam no banco.
 - **Controlar o player** (pausar, pular).
 - **Deploy público.** O servidor roda na sua máquina, em HTTP. Expor na internet exige HTTPS e o que está nos limites do guia.
 - **Ferramenta de migração de schema.** `CREATE TABLE IF NOT EXISTS` basta para 2 tabelas.

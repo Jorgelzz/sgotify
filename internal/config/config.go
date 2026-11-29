@@ -11,6 +11,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"strconv"
 	"time"
@@ -34,6 +35,9 @@ type Config struct {
 	CORSAllowedOrigin string         // CORS_ALLOWED_ORIGIN: origem liberada no CORS
 	Timezone          *time.Location // TIMEZONE: decide "em que dia" cada música foi ouvida
 	CollectInterval   time.Duration  // COLLECT_INTERVAL_MINUTES: período do coletor
+
+	// Calculado (não vem de variável).
+	SecureCookies bool // true se SPOTIFY_REDIRECT_URI é https: liga o atributo Secure dos cookies
 }
 
 // Load monta a Config a partir das variáveis de ambiente. Antes de ler qualquer
@@ -84,11 +88,21 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("COLLECT_INTERVAL_MINUTES deve ser maior que zero, recebi %q", intervalStr)
 	}
 
+	// O redirect precisa ser uma URL absoluta http(s): uma torta nunca bateria com a
+	// cadastrada no dashboard, e o cálculo do Secure (abaixo) ficaria errado em silêncio.
+	redirectURI := getEnv("SPOTIFY_REDIRECT_URI", "http://127.0.0.1:8080/callback")
+	redirect, err := url.Parse(redirectURI)
+	if err != nil || (redirect.Scheme != "http" && redirect.Scheme != "https") || redirect.Host == "" {
+		// O erro do url.Parse repetiria o valor; a mensagem fica só com o necessário.
+		return Config{}, fmt.Errorf("SPOTIFY_REDIRECT_URI inválido %q (use uma URL completa, como http://127.0.0.1:8080/callback)", redirectURI)
+	}
+
 	return Config{
 		ClientID:          clientID,
 		DBURL:             dbURL,
 		SessionSecret:     sessionSecret,
-		RedirectURI:       getEnv("SPOTIFY_REDIRECT_URI", "http://127.0.0.1:8080/callback"),
+		RedirectURI:       redirectURI,
+		SecureCookies:     redirect.Scheme == "https", // url.Parse já normaliza o esquema para minúsculas
 		Port:              getEnv("PORT", "8080"),
 		FrontendURL:       getEnv("FRONTEND_URL", "http://127.0.0.1:5173"),
 		CORSAllowedOrigin: getEnv("CORS_ALLOWED_ORIGIN", "http://127.0.0.1:5173"),

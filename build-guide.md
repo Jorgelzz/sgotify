@@ -88,6 +88,9 @@ Você já tem `main.go` e `handlers/healthz.go`. Falta fechar:
       função `Health`, rota `GET /health`. (Renomear arquivo: `git mv internal/handlers/healthz.go internal/handlers/health.go`.)
 - [ ] **Só aceitar `GET`:** troque o padrão da rota para incluir o método (`go doc net/http.ServeMux`, procure "patterns").
 - [ ] **Tratar o erro do `ListenAndServe`:** `log.Fatal` imprime e sai com código 1. Sem `println`, sem `resp`.
+- [ ] **Usar um `http.Server` próprio com `ReadHeaderTimeout`** (em vez de `http.ListenAndServe` solto): sem timeout, um cliente lento
+      segura a conexão para sempre. Algo como `srv := &http.Server{Addr: ":8080", Handler: mux, ReadHeaderTimeout: 5 * time.Second}`
+      e `log.Fatal(srv.ListenAndServe())`. Na etapa 13 ele ganha também o `Shutdown`.
 - [ ] **Teste:** crie `internal/handlers/health_test.go`.
 
 ### `internal/handlers/health_test.go`
@@ -116,7 +119,10 @@ Você já tem `main.go` e `handlers/healthz.go`. Falta fechar:
   ninguém: por isso vem primeiro.
 - **Dentro:**
   - `type Config struct { ... }` com: `ClientID`, `RedirectURI`, `Port`, `FrontendURL`, `CORSAllowedOrigin`, `Timezone`
-    (`*time.Location`), `CollectInterval` (`time.Duration`), `DBURL`, `SessionSecret`.
+    (`*time.Location`), `CollectInterval` (`time.Duration`), `DBURL`, `SessionSecret` e `SecureCookies` (`bool`).
+  - `SecureCookies` é **calculado**, não vem de variável: `true` quando `SPOTIFY_REDIRECT_URI` começa com `https://`. Assim o cookie
+    ganha o atributo `Secure` sozinho em produção, e ninguém precisa **lembrar** de ligar (esquecer seria uma falha silenciosa).
+    Em HTTP local fica `false`. Use `url.Parse` e compare o `Scheme`, em vez de `strings.HasPrefix`.
   - `func Load() (Config, error)`.
   - a leitura do `.env` com a biblioteca `godotenv` (`go get github.com/joho/godotenv`): `godotenv.Load()` **não sobrescreve**
     variável que já existe no ambiente (variável de ambiente ganha do `.env`). Um `.env` inexistente **não** é erro
@@ -136,7 +142,8 @@ Você já tem `main.go` e `handlers/healthz.go`. Falta fechar:
 
 - **Por quê:** configuração errada é a causa nº 1 de "não sobe e não sei por quê".
 - **Dentro (um teste por regra):** padrões aplicados; cada obrigatória ausente → erro que cita o nome; intervalo inválido/zero/negativo;
-  fuso inválido; `.env` lido; variável de ambiente ganha do `.env`; `.env` ausente não é erro.
+  fuso inválido; `.env` lido; variável de ambiente ganha do `.env`; `.env` ausente não é erro; `SecureCookies` falso com `http://` e
+  verdadeiro com `https://`.
 - **Isolamento (importante):** use `t.Setenv("X", "")` para zerar variáveis e `t.Chdir(t.TempDir())` para o `Load` **não ler o seu
   `.env` de verdade**. Sem isso, o teste passa na sua máquina e falha na dos outros.
 - **Pronto quando:** `go test ./internal/config/` passa e, sem `SESSION_SECRET`, o `go run .` (ligado na etapa 13) não sobe.
@@ -287,18 +294,23 @@ cada inicialização). Um `.sql` solto vira uma segunda fonte que alguém precis
 - **Por quê:** a ponta HTTP do login. Exceção consciente: chama o `spotify` direto, sem `service` (é protocolo, não regra de negócio).
 - **Dentro:**
   - interfaces **locais**: `authAPI` (`AuthURL`, `ExchangeCode`) e `identityAPI` (`UserID`).
-  - `Login`: gera verifier e state, guarda os **dois em cookies** (`HttpOnly`, `SameSite=Lax`, `Path=/callback`, 10 min), `302` para o
+  - `Login`: gera verifier e state, guarda os **dois em cookies** (`HttpOnly`, `SameSite=Lax`, `Path=/callback`, 10 min, e `Secure` conforme `cfg.SecureCookies`), `302` para o
     Spotify. Guardar em cookie (e não na memória do servidor) mantém o servidor **sem estado** e amarra o `state` ao browser.
-  - `Callback`, nesta ordem: (1) `?error=` → `400`; (2) lê os cookies e **apaga os dois já** (valem para uma tentativa só);
+  - `Callback`, nesta ordem: (1) lê os cookies e **apaga os dois já**, antes de qualquer verificação (valem para uma tentativa só: um
+    `/callback` repetido, sem cookies, é recusado); (2) `?error=` → `400`; cookies ausentes → `400`;
     (3) confere o `state` com `subtle.ConstantTimeCompare`; (4) exige `code`; (5) `ExchangeCode`; (6) `UserID(token.AccessToken)`;
     (7) `tokens.Save(ctx, id, token)`; (8) redireciona para `FRONTEND_URL`. (A sessão entra no passo da etapa 5.)
   - erros do `/callback` são **texto simples** (`http.Error`), não JSON: quem chama é o browser, no meio de um redirect.
 - **Boas práticas:** a identidade (6) vem **antes** do `Save` (7); o `id` vem do **Spotify**, nunca de algo que o browser mandou; sem
   lista de contas permitidas.
+- **Destino do redirect fixo:** o passo (8) redireciona **sempre** para `FRONTEND_URL`, que vem da configuração. **Nunca** aceite um
+  destino vindo do browser (`?next=`, `?redirect=`, `?return_to=`): seria um *open redirect*, que transforma o seu domínio num trampolim
+  de phishing.
 - **Testes (`handlers_test.go`):** Login (cookies com os atributos certos; `state` do cookie = `state` enviado; ao Spotify vai o
   **challenge**, nunca o verifier); Callback com sucesso (token salvo **em nome do id**); uma tabela de rejeições (sem cookies, state
   errado, sem code, falha na troca → `502`, falha no `/me` → `502`, `id` vazio → recusa, falha ao salvar → `500`), conferindo que
-  **nada foi salvo** e que o erro interno **não vazou**.
+  **nada foi salvo** e que o erro interno **não vazou**. Mais: o redirect final vai **sempre** para `FRONTEND_URL`, mesmo com
+  `?next=https://evil.example`, `?redirect=` ou `?return_to=` na URL.
 
 ### `internal/server/server.go`
 
@@ -307,6 +319,11 @@ cada inicialização). Um `.sql` solto vira uma segunda fonte que alguém precis
   `"GET /health"`, `"GET /login"`, `"GET /callback"`. Outro método → `405` e URL desconhecida → `404`, de graça.
 - **Teste (`server_test.go`):** cada rota chega ao handler certo (use handlers "marcadores" que respondem o próprio nome); rota que não
   existe → `404`; método errado → `405`.
+- **Uma tabela manda em tudo (proteção contra esquecimento):** declare as rotas numa **única** tabela
+  (`padrão`, `protegida bool`) e faça o `New` registrar **a partir dela**. Assim ninguém consegue registrar uma rota sem declarar, na
+  mesma linha, se ela exige sessão. O teste percorre **a mesma tabela**: toda rota `protegida` responde `401` sem cookie (e o handler
+  não roda); as abertas (`/health`, `/login`, `/callback`) não. Quando a sessão existir (etapa 5), esse teste vira a rede de segurança:
+  adicionar uma rota `/api/...` e esquecer a proteção **quebra o teste**.
 
 ### Verificação real da etapa
 
@@ -321,7 +338,7 @@ no banco: **uma** linha em `spotify_tokens` com o **seu** id. Se o `/v1/me` resp
 
 **Objetivo:** depois do login, o browser recebe um cookie assinado que diz **quem** ele é; cookie falso ou adulterado → `401`.
 
-**Primeiro passo de 10 minutos:** em `session.go`, só `type Manager struct` e `New(secret, ttl)` com as duas validações.
+**Primeiro passo de 10 minutos:** em `session.go`, só `type Manager struct` e `New(secret, ttl, secure)` com as duas validações.
 
 ### `internal/session/session.go`
 
@@ -330,15 +347,19 @@ no banco: **uma** linha em `spotify_tokens` com o **seu** id. Se o `/v1/me` resp
   `<usuário>.<validade>` (os dois primeiros pedaços, **como aparecem**) em base64url. Assinar o usuário **e** a validade é o que impede
   trocar o dono ou esticar a sessão.
 - **Dentro:**
-  - `type Manager struct { secret []byte; ttl time.Duration; now func() time.Time }`. O `now` existe para o teste fixar o relógio.
-  - `New(secret, ttl) (*Manager, error)`: segredo **< 32 bytes** → erro; `ttl <= 0` → erro; a mensagem **não** repete o segredo.
+  - `type Manager struct { secret []byte; ttl time.Duration; secure bool; now func() time.Time }`. O `now` existe para o teste fixar o
+    relógio; o `secure` vem de `cfg.SecureCookies`.
+  - `New(secret, ttl, secure) (*Manager, error)`: segredo **< 32 bytes** → erro; `ttl <= 0` → erro; a mensagem **não** repete o segredo.
   - `sum(payload) []byte`: o HMAC. `sign(userID, expires) string`: monta o valor (função **pura**, fácil de testar).
   - `verify(value) (userID string, ok bool)`, **nesta ordem**: exatamente 3 pedaços e nenhum vazio → decodifica a assinatura (use
     `base64.RawURLEncoding.Strict()`) → compara com **`hmac.Equal`** contra o HMAC **recalculado** → **só depois** lê a validade (tem que
     estar no futuro; exatamente na validade já está vencido) → decodifica o usuário (vazio → inválido). Entrada ruim → `("", false)`,
     **nunca pânico**.
-  - `Issue(w, userID) error`: recusa `userID` vazio ou > 256 bytes; `http.SetCookie` com `HttpOnly`, `SameSite=Lax`, `Path=/`, `MaxAge` = ttl.
+  - `Issue(w, userID) error`: recusa `userID` vazio ou > 256 bytes; `http.SetCookie` com `HttpOnly`, `SameSite=Lax`, `Path=/`, `MaxAge` = ttl e `Secure` = `m.secure`.
   - `UserID(r) (string, bool)`: lê o cookie e chama `verify`.
+  - `Clear(w)`: apaga o cookie no browser. Mande um `Set-Cookie` com o **mesmo `Name` e o mesmo `Path`** do `Issue`, `MaxAge: -1` (o
+    `http.SetCookie` traduz para `Max-Age=0` e `Expires` no passado) e os mesmos `HttpOnly`/`SameSite`/`Secure`. Se o `Path` ou o nome
+    não baterem, o browser trata como **outro** cookie e o original continua lá.
   - `WithUser(ctx, id) context.Context` e `UserFrom(ctx) (string, bool)`, com a chave do `context` sendo um **tipo privado**
     (`type ctxKey struct{}`) para ninguém mais conseguir gravar nela.
 - **Armadilhas reais (já aconteceram):**
@@ -348,7 +369,8 @@ no banco: **uma** linha em `spotify_tokens` com o **seu** id. Se o `/v1/me` resp
 - **Testes (`session_test.go`):** ida e volta devolve o **mesmo** usuário (inclusive com `.`, acento, espaço); vencido (inclusive na
   **fronteira exata**); validade adulterada; **usuário trocado mantendo a assinatura → falha**; assinatura adulterada; outro segredo;
   formato antigo de 2 pedaços; usuário vazio; lixo (`""`, `"a.b"`, `"a.b.c.d"`, base64 inválido, número gigante); `New` com configuração fraca
-  (e a mensagem não vaza o segredo); atributos do cookie emitido; contexto sem usuário.
+  (e a mensagem não vaza o segredo); atributos do cookie emitido (inclusive `Secure` ligado e desligado); `Clear` (mesmo nome e `Path` do `Issue`, `MaxAge` negativo, mesmos
+  atributos); contexto sem usuário.
 - **Mutação:** faça o `sign` assinar só a validade: o teste do "usuário trocado" **tem** que falhar.
 
 ### `internal/server/middleware.go` (`RequireSession`)
@@ -360,6 +382,13 @@ no banco: **uma** linha em `spotify_tokens` com o **seu** id. Se o `/v1/me` resp
 - **Padrão a aprender:** `func(http.Handler) http.Handler` é a base de todo middleware em Go.
 - **Ligue no `server.go`:** as rotas `/api/*` passam por `protect(...)`; `/health`, `/login`, `/callback` ficam abertas.
 - **Também:** no `/callback`, depois do `Save`, chame `sessions.Issue(w, id)` (e trate o erro → `500`) antes do redirect.
+- **`POST /logout`** (handler `Logout` em `handlers/auth.go`, com a interface local `sessionClearer { Clear(w) }`): chama `Clear` e
+  responde `204` sem corpo. Na tabela de rotas fica **`protegida = false` de propósito**: precisa funcionar com cookie vencido ou
+  adulterado (é justamente quando se quer limpar o browser) e é idempotente. Só `POST`: um `GET` seria disparável por qualquer página.
+  **Limite honesto:** a sessão é sem estado, então o logout apaga só a cópia **daquele browser**; não revoga um cookie roubado e **não**
+  toca nos tokens do Spotify (o coletor continua). Testes: `204` e `Set-Cookie` que apaga a sessão; **sem cookie**, com cookie
+  **adulterado** e **chamado duas vezes** continuam `204`; `GET /logout` → `405` e o handler não roda; não escreve corpo; o cookie
+  que apaga **é o mesmo** que o `Issue` cria (ida e volta pelo `Manager` real: emitir, apagar, conferir nome e `Path`).
 - **Testes:** sem cookie → `401` e o handler **não** roda; cookie adulterado/outro segredo/vencido → `401`; cookie assinado **à mão**
   (só com `crypto/hmac`, sem usar o seu pacote) é aceito: prova que o formato é o documentado; o próximo handler **enxerga o usuário**;
   dois cookies → dois usuários; **query string, headers e outros cookies não escolhem o usuário**.
@@ -378,15 +407,19 @@ no banco: **uma** linha em `spotify_tokens` com o **seu** id. Se o `/v1/me` resp
 
 - **CORS:**
   - `Access-Control-Allow-Origin` = **a origem configurada**, **nunca `*`**.
-  - `Access-Control-Allow-Credentials: true` (sem isso o browser não envia o cookie), `Vary: Origin`, `Allow-Methods: GET, OPTIONS`,
+  - `Access-Control-Allow-Credentials: true` (sem isso o browser não envia o cookie), `Vary: Origin`, `Allow-Methods: GET, POST, OPTIONS` (o `POST` é do `/logout`),
     `Allow-Headers: Content-Type`.
-  - **Preflight** (`OPTIONS`): `204`, sem corpo, **sem chamar o próximo handler**.
+  - **Preflight** (`OPTIONS`): `204`, sem corpo, **sem chamar o próximo handler**. O CORS é uma regra do **browser** (o `curl` o ignora):
+    ele só decide se o JavaScript de **outro site** pode ler a resposta. Quem protege os dados é o `RequireSession`.
+- **SecurityHeaders:** middleware simples que põe em **toda** resposta `X-Content-Type-Options: nosniff` (o browser não "adivinha" o
+  tipo do conteúdo) e `Cache-Control: no-store` (os dados são pessoais e dinâmicos: nem o browser nem um intermediário devem guardá-los).
+  Em **toda** resposta, e não só nas de `/api/*`, para não depender de lembrar rota por rota (inclui `401`, `404`, `405` e o preflight).
   - **Por que envolver o mux inteiro:** o mux só registra `GET`; um `OPTIONS` cairia em `405` antes de chegar a qualquer middleware interno.
   - O `401` também precisa levar os headers (o CORS fica **por fora** da sessão), senão o front não consegue **ler** o `401`.
 - **Logger:** `statusRecorder` que embrulha o `ResponseWriter` (`WriteHeader` guarda o status) e uma linha por requisição: método,
   **caminho**, status, duração. **Nunca a query string** (no `/callback` ela traz o `code` do OAuth).
-- **Ordem em `server.New`:** `Logger(CORS(origem)(mux))`, de fora para dentro.
-- **Testes:** header de origem correto (e `!= "*"`); credenciais; `Vary`; preflight `204` sem corpo e **sem chegar ao handler**;
+- **Ordem em `server.New`:** `Logger(SecurityHeaders(CORS(origem)(mux)))`, de fora para dentro.
+- **Testes:** os dois cabeçalhos de segurança presentes em `200`, `401`, `404`, `405` e no preflight; header de origem correto (e `!= "*"`); credenciais; `Vary`; preflight `204` sem corpo e **sem chegar ao handler**;
   preflight funciona pelo servidor completo e **sem sessão**; `401` com CORS; o log tem método/caminho/status e **não** contém a query
   (troque `log.SetOutput` por um buffer e **restaure** depois com `t.Cleanup`).
 
@@ -461,6 +494,19 @@ no banco: **uma** linha em `spotify_tokens` com o **seu** id. Se o `/v1/me` resp
   texto; o service recebe o usuário **do context**; `?user=mallory` na URL é **ignorado**; **sem usuário no context → `401` e o service
   não é chamado**.
 - **Ligue** em `server.New` (protegida por `RequireSession`).
+
+### Limite por usuário e cache curto (proteção da cota compartilhada)
+
+- **Por quê:** cada chamada a `/api/now-playing` vira uma chamada ao Spotify, e, pelo que sei, o limite de uso do Spotify é **por
+  aplicativo** (por `client id`), e não por pessoa. Com o sistema aberto, **um** usuário insistente (um front com `setInterval` de 100 ms,
+  ou um script) pode esgotar a cota e derrubar o now-playing de **todos**. (Confirme o modelo de limite na documentação do Spotify.)
+- **Dentro:** (1) um limitador **por usuário** (um mapa `userID → limiter`; a biblioteca `golang.org/x/time/rate` serve, no espírito de
+  "usar lib de apoio"): estourou → `429` com `Retry-After`, **sem chamar o Spotify**. (2) um **cache curto** (2 a 3 s) do resultado por
+  usuário: o front consulta de poucos em poucos segundos, e várias consultas seguidas viram uma só chamada ao Spotify.
+- **Cuidados:** a chave do limitador e do cache é o `userID` **vindo da sessão** (nunca algo que o cliente manda); o mapa cresce com o
+  número de usuários, então apague entradas ociosas; o cache nunca devolve o resultado de **outro** usuário.
+- **Testes:** acima do limite → `429` e o Spotify **não** é chamado; o limite de A **não** consome o de B; duas chamadas dentro da janela
+  → **uma** chamada ao Spotify; A e B nunca compartilham cache (relógio injetado, sem `time.Sleep`).
 
 ### Verificação real
 
@@ -637,9 +683,12 @@ o **seu** `spotify_user_id`.
 1. `go build ./... && go vet ./... && go test ./...` limpos; e com `TEST_DB_URL` os testes de banco também.
 2. Duas contas (a segunda cadastrada no *User Management* do dashboard): cada uma faz login, e `/api/top-week` e `/api/calendar` mostram
    **só os próprios** dados.
-3. `curl` sem cookie → `401`; com cookie adulterado → `401`; `?user=outra` → ignorado.
+3. `curl` sem cookie → `401`; com cookie adulterado → `401`; `?user=outra` → ignorado; as respostas trazem `Cache-Control: no-store`
+   e `X-Content-Type-Options: nosniff` (`curl -i`).
 4. `Ctrl+C` encerra sem erro, e o log mostra o coletor terminando.
 5. Mutações de segurança (seção 13 do guia) todas **pegas** pelos testes.
+6. `curl -i -X POST http://127.0.0.1:8080/logout` → `204` com `Set-Cookie` apagando a sessão; no browser, depois do logout, `/api/*`
+   volta a responder `401`. `GET /logout` → `405`.
 
 **Commit:** `feat: wire everything in main with graceful shutdown`.
 
@@ -648,5 +697,7 @@ o **seu** `spotify_user_id`.
 ## Depois que tudo estiver pronto
 
 - Atualize o [README.md](README.md) (status) e o [guide-structure.md](guide-structure.md) se alguma decisão mudou no caminho.
-- Itens que ficaram **de fora de propósito** e são bons próximos estudos: `/logout`, `Secure` + HTTPS, rate limiting em `/login`,
-  criptografar o token no banco, coletor em paralelo, ferramenta de migração.
+- Itens que ficaram **de fora de propósito** e são bons próximos estudos: revogação de sessão no servidor (o `/logout` só apaga o cookie
+  daquele browser) e "sair de todos os dispositivos", proteção CSRF do `/logout` (token ou conferência do `Origin`), apagar a conta e
+  revogar o acesso, HTTPS de verdade (o `Secure` do cookie já liga sozinho com um `SPOTIFY_REDIRECT_URI` `https://`), rate limiting em
+  `/login`, criptografar o token no banco, coletor em paralelo, ferramenta de migração.
