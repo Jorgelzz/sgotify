@@ -39,7 +39,9 @@ e não existe mais.
 
 Regras de estudo:
 
-- Só **biblioteca padrão** do Go, com **uma** exceção: o driver `pgx` para falar com o PostgreSQL.
+- **Sem framework web** (nada de Gin, Echo etc.): rotas, handlers e middlewares com o `net/http` para aprender como funciona por baixo.
+- Bibliotecas que só **facilitam tarefas de apoio** (ler `.env`, falar com o PostgreSQL) são bem-vindas e devem ser usadas, em vez de
+  reescrever o que já existe. Hoje: `github.com/jackc/pgx/v5` (driver do PostgreSQL) e `github.com/joho/godotenv` (leitura do `.env`).
 - Cada arquivo tem, no topo, a ordem de criação e o motivo de existir. Cada função tem comentário **colado** nela (sem linha em
   branco entre os dois), para o `go doc` mostrar a descrição.
 - O código é escrito **por mim**, etapa por etapa. Ajuda externa (pessoas, IA) serve para **explicar, revisar e apontar erros**,

@@ -118,8 +118,9 @@ Você já tem `main.go` e `handlers/healthz.go`. Falta fechar:
   - `type Config struct { ... }` com: `ClientID`, `RedirectURI`, `Port`, `FrontendURL`, `CORSAllowedOrigin`, `Timezone`
     (`*time.Location`), `CollectInterval` (`time.Duration`), `DBURL`, `SessionSecret`.
   - `func Load() (Config, error)`.
-  - uma função pequena que lê o `.env` (linha `CHAVE=valor`, ignora vazias e `#`), **sem sobrescrever** variável que já existe no
-    ambiente (variável de ambiente ganha do `.env`). Um `.env` inexistente **não** é erro (`errors.Is(err, os.ErrNotExist)`).
+  - a leitura do `.env` com a biblioteca `godotenv` (`go get github.com/joho/godotenv`): `godotenv.Load()` **não sobrescreve**
+    variável que já existe no ambiente (variável de ambiente ganha do `.env`). Um `.env` inexistente **não** é erro
+    (`errors.Is(err, os.ErrNotExist)`); qualquer outro erro é.
   - uma função `getEnv(chave, padrão)`.
 - **Regras de validação:** `SPOTIFY_CLIENT_ID`, `DB_URL` e `SESSION_SECRET` obrigatórias, com erro que cita **o nome** da variável.
   `COLLECT_INTERVAL_MINUTES` precisa ser número **> 0** (o `time.NewTicker` entra em pânico com 0). `TIMEZONE` precisa carregar com
@@ -202,7 +203,7 @@ Você já tem `main.go` e `handlers/healthz.go`. Falta fechar:
 **Antes:** apague `database/create_tables.sql`. O desenho tem **uma** fonte da verdade para o schema, que é o `Migrate` em Go (roda a
 cada inicialização). Um `.sql` solto vira uma segunda fonte que alguém precisa lembrar de rodar.
 
-**Dependência nova:** `go get github.com/jackc/pgx/v5` (a única de fora do projeto).
+**Dependência nova:** `go get github.com/jackc/pgx/v5` (o `godotenv` já entrou na etapa 1).
 
 ### `internal/storage/postgres.go`
 

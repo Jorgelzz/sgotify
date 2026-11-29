@@ -434,8 +434,8 @@ type Store interface {
 
 ### Decisões
 
-- **Driver:** `pgx` (`github.com/jackc/pgx/v5/stdlib`) através de `database/sql`, a interface da biblioteca padrão. Única dependência
-  externa.
+- **Driver:** `pgx` (`github.com/jackc/pgx/v5/stdlib`) através de `database/sql`, a interface da biblioteca padrão. (A outra
+  dependência externa é o `godotenv`, só para ler o `.env`; o projeto não usa framework web.)
 - **`sql.Open` não conecta:** `Open` faz `PingContext` com timeout, para falhar na inicialização e não na primeira requisição.
 - **Parâmetros, nunca concatenação:** o `userID` (e todo valor) vai como `$1`, `$2`... Um id malicioso (`x' OR '1'='1`) é só um texto
   que não casa com ninguém.

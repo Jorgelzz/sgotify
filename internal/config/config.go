@@ -1,10 +1,13 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
 	"time"
+
+	"github.com/joho/godotenv"
 )
 
 type Config struct {
@@ -18,7 +21,20 @@ type Config struct {
 	DBURL                  string
 }
 
+// Load monta a Config a partir das variáveis de ambiente. Antes de ler qualquer
+// uma, carrega o arquivo .env (se existir) para o ambiente: assim o mesmo código
+// funciona em desenvolvimento (com .env) e em produção (variáveis exportadas).
+//
+// A leitura do arquivo é feita pela biblioteca godotenv. Duas propriedades dela
+// que o sistema usa (e que os testes abaixo garantem):
+//   - godotenv.Load NÃO sobrescreve variável que já existe no ambiente, então o
+//     que foi exportado no terminal continua mandando mais que o arquivo;
+//   - arquivo inexistente devolve um erro "not exist", que aqui NÃO é problema
+//     (em produção não há .env); qualquer outro erro é.
 func Load() (Config, error) {
+	if err := godotenv.Load(); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return Config{}, fmt.Errorf("carregando .env: %w", err)
+	}
 
 	tz := os.Getenv("TIMEZONE")
 	if tz == "" {
