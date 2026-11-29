@@ -13,6 +13,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
+	"net/url"
 )
 
 // NewVerifier sorteia o "code verifier" do PKCE: 32 bytes aleatórios em base64url
@@ -48,4 +49,53 @@ func randomString(n int) (string, error) {
 		return "", fmt.Errorf("sorteando %d bytes: %w", n, err)
 	}
 	return base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+// ------------------------------------------------------------- URL de login
+
+// Endereço da tela de login do Spotify, onde o usuário autoriza o app.
+const defaultAuthorizeURL = "https://accounts.spotify.com/authorize"
+
+// authScopes são as permissões pedidas ao usuário, separadas por espaço (o
+// formato do OAuth). São só as 3 que o sistema usa:
+//   - user-read-currently-playing: o que está tocando agora;
+//   - user-read-recently-played: o histórico que o coletor copia;
+//   - user-top-read: as músicas mais ouvidas.
+const authScopes = "user-read-currently-playing user-read-recently-played user-top-read"
+
+// Auth fala o OAuth com o Spotify: monta a URL de login e (nos próximos passos)
+// troca o code por token. Cada campo é guardado uma vez, na criação, e só lido
+// depois. O endereço da tela de login é um CAMPO (e não só a constante) para o
+// teste poder apontá-lo para outro lugar quando for preciso.
+type Auth struct {
+	clientID     string
+	redirectURI  string // idêntico ao cadastrado no dashboard do Spotify
+	authorizeURL string
+}
+
+// NewAuth cria o Auth com os endereços reais do Spotify.
+func NewAuth(clientID, redirectURI string) *Auth {
+	return &Auth{
+		clientID:     clientID,
+		redirectURI:  redirectURI,
+		authorizeURL: defaultAuthorizeURL,
+	}
+}
+
+// AuthURL monta a URL para onde o browser do usuário é mandado no login. Leva o
+// state (anti-CSRF) e o challenge (PKCE) gerados para ESTE login.
+//
+// A query é montada com url.Values e NÃO com concatenação de texto: o
+// Encode() faz o escape certo de cada valor (espaço, &, =, ?, #...). Com
+// concatenação, um valor com "&" criaria parâmetros novos na URL.
+func (a *Auth) AuthURL(state, challenge string) string {
+	q := url.Values{}
+	q.Set("response_type", "code")
+	q.Set("client_id", a.clientID)
+	q.Set("redirect_uri", a.redirectURI)
+	q.Set("scope", authScopes)
+	q.Set("state", state)
+	q.Set("code_challenge_method", "S256")
+	q.Set("code_challenge", challenge)
+	return a.authorizeURL + "?" + q.Encode()
 }

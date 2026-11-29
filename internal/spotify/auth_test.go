@@ -1,7 +1,11 @@
 package spotify
 
 import (
+	"net/url"
 	"regexp"
+	"slices"
+	"sort"
+	"strings"
 	"testing"
 )
 
@@ -87,5 +91,99 @@ func TestNewState(t *testing.T) {
 	}
 	if s == other {
 		t.Errorf("dois states iguais (%q): não está sendo aleatório", s)
+	}
+}
+
+// ------------------------------------------------------------------- AuthURL
+
+// parseAuthURL quebra a URL de login em partes para o teste conferir cada uma.
+// Compara-se a URL PARSEADA, e não o texto: a ordem dos parâmetros não importa,
+// mas o valor de cada um (depois de desfeito o escape) importa muito.
+func parseAuthURL(t *testing.T, raw string) *url.URL {
+	t.Helper()
+	u, err := url.Parse(raw)
+	if err != nil {
+		t.Fatalf("AuthURL devolveu uma URL inválida %q: %v", raw, err)
+	}
+	return u
+}
+
+// A URL de login precisa apontar para o endereço certo do Spotify e levar
+// EXATAMENTE os 7 parâmetros do fluxo OAuth + PKCE, cada um uma única vez.
+func TestAuthURLParameters(t *testing.T) {
+	a := NewAuth("client-123", "http://127.0.0.1:8080/callback")
+
+	u := parseAuthURL(t, a.AuthURL("state-abc", "challenge-xyz"))
+
+	if got := u.Scheme + "://" + u.Host + u.Path; got != "https://accounts.spotify.com/authorize" {
+		t.Errorf("endereço = %q, esperado https://accounts.spotify.com/authorize", got)
+	}
+
+	want := map[string]string{
+		"response_type":         "code",
+		"client_id":             "client-123",
+		"redirect_uri":          "http://127.0.0.1:8080/callback",
+		"state":                 "state-abc",
+		"code_challenge_method": "S256",
+		"code_challenge":        "challenge-xyz",
+		"scope":                 authScopes,
+	}
+	query := u.Query()
+	for key, value := range want {
+		values := query[key]
+		if len(values) != 1 {
+			t.Errorf("parâmetro %q aparece %d vezes, esperado 1", key, len(values))
+			continue
+		}
+		if values[0] != value {
+			t.Errorf("%s = %q, esperado %q", key, values[0], value)
+		}
+	}
+	if len(query) != len(want) {
+		t.Errorf("a URL tem %d parâmetros, esperado %d: %v", len(query), len(want), query)
+	}
+}
+
+// Os 3 scopes que o sistema usa, e SÓ eles: pedir permissão a mais assusta o
+// usuário na tela de consentimento, e a menos quebra as chamadas depois.
+func TestAuthURLScopes(t *testing.T) {
+	a := NewAuth("c", "http://127.0.0.1:8080/callback")
+
+	u := parseAuthURL(t, a.AuthURL("s", "c"))
+	got := strings.Fields(u.Query().Get("scope"))
+	sort.Strings(got)
+
+	want := []string{"user-read-currently-playing", "user-read-recently-played", "user-top-read"}
+	if !slices.Equal(got, want) {
+		t.Errorf("scopes = %v, esperado %v", got, want)
+	}
+}
+
+// Valores com caracteres especiais (&, =, espaço, ?, #) precisam voltar
+// IGUAIS depois de parseados, e não podem criar parâmetros novos. É para isso
+// que a URL é montada com url.Values (que faz o escape), e não concatenando texto:
+// com concatenação, um state "a&scope=tudo" injetaria um parâmetro.
+func TestAuthURLEscapesValues(t *testing.T) {
+	a := NewAuth("id com espaço", "http://127.0.0.1:8080/callback?x=1&y=2")
+
+	u := parseAuthURL(t, a.AuthURL("a b&scope=tudo=#?", "c&d"))
+	q := u.Query()
+
+	checks := map[string]string{
+		"client_id":      "id com espaço",
+		"redirect_uri":   "http://127.0.0.1:8080/callback?x=1&y=2",
+		"state":          "a b&scope=tudo=#?",
+		"code_challenge": "c&d",
+	}
+	for key, want := range checks {
+		if got := q.Get(key); got != want {
+			t.Errorf("%s = %q, esperado %q (o escape quebrou o valor)", key, got, want)
+		}
+	}
+	if len(q) != 7 {
+		t.Errorf("a URL tem %d parâmetros, esperado 7: um valor injetou parâmetros novos? %v", len(q), q)
+	}
+	if got := q.Get("scope"); got != authScopes {
+		t.Errorf("scope = %q: o state conseguiu sobrescrever o scope", got)
 	}
 }
