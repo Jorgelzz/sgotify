@@ -204,5 +204,7 @@ Os testes de banco são **de integração**: apagam linhas, então usam o banco 
 
 ## 7. Onde continuar
 
+- **[build-guide.md](build-guide.md)**: o passo a passo de construção, **arquivo por arquivo e em ordem**, com o porquê de cada um.
+  É o que abrir quando a pergunta for "qual é o próximo passo?".
 - **[guide-structure.md](guide-structure.md)**: arquitetura em camadas, fluxo de login e sessão, CORS, rotas e formatos, configuração,
   estrutura de pastas, modelo de dados, coletor, testes, limites conhecidos e lições da primeira versão.
