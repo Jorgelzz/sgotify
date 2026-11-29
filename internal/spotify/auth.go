@@ -77,6 +77,13 @@ const defaultTokenURL = "https://accounts.spotify.com/api/token"
 // limite nenhum: um servidor que não responde travaria a goroutine para sempre.
 const defaultHTTPTimeout = 10 * time.Second
 
+// ErrInvalidGrant diz que o Spotify recusou a "concessão" (o code ou o refresh
+// token) com o erro "invalid_grant". No refresh, o caso típico é a pessoa ter
+// REMOVIDO o acesso do app na conta dela: o refresh token nunca mais vale e só um
+// novo login resolve. É um erro à parte (errors.Is) porque pede essa ação, ao
+// contrário de uma falha passageira (rede, 503).
+var ErrInvalidGrant = errors.New("concessão inválida ou revogada")
+
 // Auth fala o OAuth com o Spotify: monta a URL de login, troca o code por token
 // e renova o token. Cada campo é guardado uma vez, na criação, e só lido depois.
 //
@@ -211,6 +218,9 @@ func (a *Auth) requestToken(ctx context.Context, form url.Values) (tokenResponse
 			Error string `json:"error"`
 		}
 		if json.NewDecoder(body).Decode(&e) == nil && e.Error != "" && len(e.Error) <= 50 {
+			if e.Error == "invalid_grant" {
+				return tokenResponse{}, fmt.Errorf("o Spotify respondeu status %d (%s): %w", resp.StatusCode, e.Error, ErrInvalidGrant)
+			}
 			return tokenResponse{}, fmt.Errorf("o Spotify respondeu status %d (%s)", resp.StatusCode, e.Error)
 		}
 		return tokenResponse{}, fmt.Errorf("o Spotify respondeu status %d", resp.StatusCode)

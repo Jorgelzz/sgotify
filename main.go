@@ -1,68 +1,154 @@
-// ORDEM DE CRIAÇÃO: 0º (Etapa 0 — servidor mínimo com /status)
+// ORDEM DE CRIAÇÃO: 0º (Etapa 0), reescrito na etapa 4 (ligação provisória) e
+// completado na etapa 13.
 //
 // POR QUE EXISTE:
 //
-//	É o ponto de entrada do programa: o `go run .` começa aqui. Fica PEQUENO
-//	de propósito: só "monta as peças e liga". Toda a lógica mora em internal/.
-//	Nesta etapa ele só sobe um servidor HTTP com uma rota, para provar que o
-//	ambiente Go funciona. Nas próximas etapas ele passa a montar config, banco,
-//	services e handlers (injeção de dependências).
+//	É o ponto de entrada do programa: o `go run .` começa aqui. Fica PEQUENO de
+//	propósito: só "monta as peças e liga" (injeção de dependências). Nenhuma lógica
+//	mora aqui; ela fica em internal/.
+//
+//	VERSÃO PROVISÓRIA (etapa 5): liga configuração, banco, sessão, login, CORS, log e rotas.
+//	Ainda faltam as rotas de dados (8 a 12) e o coletor (10). A etapa 13 fecha
+//	a montagem.
 //
 // "package main" é o que diz ao Go que isto é um PROGRAMA executável (e não uma
 // biblioteca): só o pacote main, com uma função main(), vira um binário.
 package main
 
 import (
+	"context"
+	"errors"
 	"log"
+	"net"
 	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
-	// Caminho completo do pacote: <nome do módulo no go.mod>/<pasta>.
-	// A pasta é internal/, então SÓ este módulo pode importá-la (regra do compilador).
+	"github.com/jorgelzz/sgotify/internal/config"
 	"github.com/jorgelzz/sgotify/internal/handlers"
+	"github.com/jorgelzz/sgotify/internal/server"
+	"github.com/jorgelzz/sgotify/internal/service"
+	"github.com/jorgelzz/sgotify/internal/session"
+	"github.com/jorgelzz/sgotify/internal/spotify"
+	"github.com/jorgelzz/sgotify/internal/storage"
 )
 
-// main é a primeira função que o Go executa. Se ela retornar, o programa termina:
-// por isso o servidor precisa ficar "preso" aqui dentro (ListenAndServe só
-// volta quando o servidor PARA).
+// sessionTTL é a validade do cookie de sessão. Passado esse prazo, a pessoa
+// precisa passar de novo pelo /login.
+const sessionTTL = 7 * 24 * time.Hour
+
+// main só chama run e, se vier erro, imprime e sai com código 1.
+//
+// Por que não fazer tudo aqui? O log.Fatal encerra o programa NA HORA e PULA os
+// `defer` (como o db.Close()). Com o run, os defer rodam quando ele retorna, e só
+// depois o main sai.
 func main() {
-	// Registra "quando chegar uma requisição em /status, chame handlers.Status".
-	// Note que passamos a função SEM parênteses: estamos entregando a função,
-	// não chamando ela agora.
-	//
-	// PARA CORRIGIR (1): este padrão aceita QUALQUER método (GET, POST, DELETE...).
-	// A API só lê dados. Desde o Go 1.22, o padrão pode começar pelo método,
-	// no formato "MÉTODO /caminho": aí os outros métodos recebem 405
-	// automaticamente. Procure "patterns" na doc de http.ServeMux (go doc http.ServeMux).
-	//
-	// ATENÇÃO (2): HandleFunc usa o "mux padrão" do pacote http, que é uma
-	// variável GLOBAL. Para esta etapa está ok; mais adiante o guia usa
-	// http.NewServeMux() para o servidor não depender de estado global.
-	http.HandleFunc("/health", handlers.Health)
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
 
-	// O log vai para a saída de erro com data e hora.
-	//
-	// PARA CORRIGIR (3): esta mensagem é impressa ANTES de a porta abrir. Se a
-	// porta estiver ocupada, ela mente ("rodando") e logo depois o programa
-	// falha. Considere avisar depois de saber que deu certo, ou aceite a
-	// imprecisão e garanta que a falha apareça logo em seguida.
-	log.Println("Server is running on port 8080")
+// run monta as peças, de baixo para cima, e roda o servidor até receber Ctrl+C.
+func run() error {
+	// 1. Configuração: lê o .env e o ambiente. Falta de variável obrigatória
+	// derruba o programa AQUI, na partida, com uma mensagem que diz qual.
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
 
-	// ListenAndServe abre a porta e fica atendendo requisições PARA SEMPRE.
-	// O segundo argumento (nil) significa "use o mux padrão", o mesmo em que
-	// registramos o /status acima.
-	//
-	// O valor devolvido é um `error`, e só chega aqui quando o servidor PAROU
-	// (porta ocupada, por exemplo). Aqui ele é guardado em resp.
-	resp := http.ListenAndServe(":8080", nil)
+	// 2. O ctx é cancelado quando chega Ctrl+C (ou SIGTERM). Tudo o que recebe
+	// esse ctx para de trabalhar junto.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
-	// PARA CORRIGIR (4): println (minúsculo) é uma função antiga embutida na
-	// linguagem, feita para depuração. Ela escreve na saída de erro, mas NÃO sabe
-	// formatar um `error`: imprime algo como "(0x7ff6...,0xc000...)" em vez do
-	// texto do erro. Use o pacote log, que sabe imprimir erros.
-	//
-	// PARA CORRIGIR (5): depois da falha, o programa termina com código de saída 0,
-	// que significa "tudo certo". Para o sistema operacional (e qualquer script)
-	// saber que deu errado, o código precisa ser DIFERENTE de zero. O log.Fatal
-	// imprime a mensagem E encerra com código 1 numa tacada só.
-	println(resp)
+	// 3. Banco: abre, confirma que responde e cria as tabelas que faltam.
+	db, err := storage.Open(ctx, cfg.DBURL)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	if err := storage.Migrate(ctx, db); err != nil {
+		return err
+	}
+
+	// 4. Sessões: valida o segredo (mínimo 32 bytes) e o ttl NA PARTIDA.
+	sessions, err := session.New([]byte(cfg.SessionSecret), sessionTTL, cfg.SecureCookies)
+	if err != nil {
+		return err
+	}
+
+	// 5. Peças do login. Os tipos reais satisfazem, sozinhos, as interfaces que o
+	// handler declarou (Auth → authAPI, Client → identityAPI, TokenStore → tokenSaver).
+	spotifyAuth := spotify.NewAuth(cfg.ClientID, cfg.RedirectURI)
+	tokenStore := storage.NewTokenStore(db)
+	// O Client busca o token DE CADA PESSOA no banco e o renova sozinho (Auth).
+	spotifyClient := spotify.NewClient(spotifyAuth, tokenStore)
+	auth := handlers.NewAuthHandler(
+		spotifyAuth,
+		spotifyClient,
+		tokenStore,
+		sessions,
+		cfg.FrontendURL,
+		cfg.SecureCookies,
+	)
+
+	// 6. Rotas. O server.New recusa subir se faltar algum handler.
+	handler, err := server.New(server.Routes{
+		Health:   handlers.Health,
+		Login:    auth.Login,
+		Callback: auth.Callback,
+		Logout:   handlers.NewLogoutHandler(sessions),
+
+		NowPlaying: handlers.NowPlaying(service.NewNowPlayingService(spotifyClient)),
+
+		Protect: server.RequireSession(sessions),
+	}, cfg.CORSAllowedOrigin)
+	if err != nil {
+		return err
+	}
+
+	// 7. Servidor próprio (e não http.ListenAndServe solto): com timeout para ler
+	// os cabeçalhos (sem ele, um cliente lento segura a conexão para sempre) e com
+	// desligamento educado.
+	srv := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	// Abre a porta ANTES de avisar: se ela estiver ocupada, o erro vem aqui e o
+	// log nunca diz "ouvindo" mentindo.
+	ln, err := net.Listen("tcp", ":"+cfg.Port)
+	if err != nil {
+		return err
+	}
+	log.Printf("sgotify ouvindo na porta %s (login: %s)", cfg.Port, cfg.RedirectURI)
+
+	// No Ctrl+C: para de aceitar conexões novas e dá até 10 s para as em andamento
+	// terminarem. O canal avisa quando o desligamento acabou, para o run esperar
+	// antes de fechar o banco.
+	shutdownDone := make(chan struct{})
+	go func() {
+		defer close(shutdownDone)
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			log.Printf("desligando o servidor: %v", err)
+		}
+	}()
+
+	// Serve fica "preso" aqui até o servidor parar. No desligamento pedido ele
+	// devolve http.ErrServerClosed, que NÃO é erro.
+	err = srv.Serve(ln)
+	if errors.Is(err, http.ErrServerClosed) {
+		<-shutdownDone
+		return nil
+	}
+	// O servidor caiu por outro motivo: cancela o ctx para a goroutine acima terminar.
+	stop()
+	<-shutdownDone
+	return err
 }

@@ -39,6 +39,18 @@ type tokenSaver interface {
 	Save(ctx context.Context, userID string, t spotify.Token) error
 }
 
+// sessionClearer é o que o logout precisa da sessão: mandar o navegador apagar o
+// cookie. Interface separada da do login: cada handler declara SÓ o que usa.
+type sessionClearer interface {
+	Clear(w http.ResponseWriter)
+}
+
+// sessionIssuer é o que o login precisa da sessão: dar ao browser o cookie que
+// diz QUEM ele é. O *session.Manager satisfaz sozinho.
+type sessionIssuer interface {
+	Issue(w http.ResponseWriter, userID string) error
+}
+
 const (
 	stateCookie    = "sgotify_state"
 	verifierCookie = "sgotify_verifier"
@@ -56,6 +68,7 @@ type AuthHandler struct {
 	auth        authAPI
 	identity    identityAPI
 	tokens      tokenSaver
+	sessions    sessionIssuer
 	frontendURL string // destino FIXO do fim do login: nunca vem do browser
 	secure      bool   // atributo Secure dos cookies (cfg.SecureCookies)
 
@@ -66,12 +79,14 @@ type AuthHandler struct {
 }
 
 // NewAuthHandler monta o handler. frontendURL é para onde o browser vai quando o
-// login termina; secure vem de cfg.SecureCookies.
-func NewAuthHandler(auth authAPI, identity identityAPI, tokens tokenSaver, frontendURL string, secure bool) *AuthHandler {
+// login termina; secure vem de cfg.SecureCookies (e vale para os cookies do
+// login; o do cookie de sessão é decidido pelo próprio sessions).
+func NewAuthHandler(auth authAPI, identity identityAPI, tokens tokenSaver, sessions sessionIssuer, frontendURL string, secure bool) *AuthHandler {
 	return &AuthHandler{
 		auth:        auth,
 		identity:    identity,
 		tokens:      tokens,
+		sessions:    sessions,
 		frontendURL: frontendURL,
 		secure:      secure,
 		newVerifier: spotify.NewVerifier,
@@ -113,9 +128,12 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 //  7. pergunta ao Spotify QUEM é a conta dona do token (o id vem do Spotify,
 //     nunca do browser) → 502 se falhar ou vier vazio;
 //  8. grava o token EM NOME desse id → 500 se falhar;
-//  9. redireciona (302) para o FRONTEND_URL, que vem da configuração.
+//  9. emite o cookie de sessão desse mesmo id → 500 se falhar;
+//  10. redireciona (302) para o FRONTEND_URL, que vem da configuração.
 //
 // A identidade (7) vem ANTES de gravar (8): um token nunca é guardado sem dono.
+// O token (8) vem ANTES da sessão (9): ninguém fica "logado" sem token guardado.
+// A sessão só nasce no caminho feliz; nenhuma rejeição acima emite cookie.
 func (h *AuthHandler) Callback(w http.ResponseWriter, r *http.Request) {
 	stateFromCookie := readCookie(r, stateCookie)
 	verifier := readCookie(r, verifierCookie)
@@ -161,7 +179,31 @@ func (h *AuthHandler) Callback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// O id da sessão é o MESMO que o Spotify devolveu no passo 7: nunca algo que
+	// o browser mandou.
+	if err := h.sessions.Issue(w, userID); err != nil {
+		plainError(w, http.StatusInternalServerError, "internal error", err)
+		return
+	}
+
 	http.Redirect(w, r, h.frontendURL, http.StatusFound)
+}
+
+// NewLogoutHandler devolve o handler do POST /logout: manda o navegador apagar o
+// cookie de sessão e responde 204, sem corpo.
+//
+// Não lê o cookie que veio: sem cookie, adulterado ou vencido, o resultado é o
+// mesmo (é nesses casos que se quer limpar o navegador), e repetir dá o mesmo
+// resultado (idempotente). Quem garante o "só POST" é a tabela de rotas do server.
+//
+// LIMITE HONESTO: a sessão não tem estado no servidor, então o logout apaga só a
+// cópia DAQUELE navegador. Não revoga um cookie roubado (vale até vencer) e não
+// toca nos tokens do Spotify (o coletor continua).
+func NewLogoutHandler(sessions sessionClearer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		sessions.Clear(w)
+		w.WriteHeader(http.StatusNoContent)
+	}
 }
 
 // setLoginCookie grava um cookie do login (state ou verifier).

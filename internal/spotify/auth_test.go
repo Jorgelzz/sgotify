@@ -419,6 +419,52 @@ func TestRefreshErrors(t *testing.T) {
 	}
 }
 
+// O Spotify diz "invalid_grant" quando o refresh token não vale mais (a pessoa
+// removeu o acesso do app, por exemplo). Esse caso tem um erro PRÓPRIO
+// (errors.Is(err, ErrInvalidGrant)), porque pede uma ação diferente das outras
+// falhas: entrar de novo. Os demais erros NÃO podem ser confundidos com ele.
+func TestRefreshInvalidGrantIsATypedError(t *testing.T) {
+	tests := []struct {
+		name   string
+		status int
+		body   string
+		want   bool
+	}{
+		{"invalid_grant", 400, `{"error":"invalid_grant","error_description":"Refresh token revoked"}`, true},
+		{"invalid_client não é invalid_grant", 400, `{"error":"invalid_client"}`, false},
+		{"erro do servidor", 503, `{"error":"server_error"}`, false},
+		{"corpo que só cita invalid_grant", 400, `{"error":"x","error_description":"invalid_grant"}`, false},
+		{"sem corpo", 400, ``, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a, _ := newTokenServer(t, tt.status, tt.body)
+
+			_, err := a.Refresh(context.Background(), "old-refresh")
+
+			if err == nil {
+				t.Fatal("deveria dar erro")
+			}
+			if got := errors.Is(err, ErrInvalidGrant); got != tt.want {
+				t.Errorf("errors.Is(err, ErrInvalidGrant) = %v, esperado %v; erro: %v", got, tt.want, err)
+			}
+		})
+	}
+}
+
+// O erro tipado continua sem vazar o corpo da resposta nem o refresh token.
+func TestInvalidGrantErrorDoesNotLeak(t *testing.T) {
+	a, _ := newTokenServer(t, 400, `{"error":"invalid_grant","error_description":"CORPO-SECRETO"}`)
+
+	_, err := a.Refresh(context.Background(), "refresh-secreto")
+
+	for _, leak := range []string{"CORPO-SECRETO", "refresh-secreto"} {
+		if err != nil && strings.Contains(err.Error(), leak) {
+			t.Errorf("o erro vazou %q: %v", leak, err)
+		}
+	}
+}
+
 // O ctx comanda a chamada: se já foi cancelado, a requisição nem sai, e o erro
 // "embrulha" context.Canceled (errors.Is reconhece), para quem chama saber o motivo.
 func TestExchangeCodeAndRefreshRespectContext(t *testing.T) {

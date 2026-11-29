@@ -173,6 +173,46 @@ func TestUpstreamErrorNoTokenIsNotLogged(t *testing.T) {
 	}
 }
 
+// -------------------------------------------------------------- userOrReject
+
+// Com usuário no context (o que o RequireSession deixa), devolve o usuário e NÃO
+// escreve nada na resposta (o handler segue).
+func TestUserOrRejectWithUser(t *testing.T) {
+	rec := httptest.NewRecorder()
+
+	id, ok := userOrReject(rec, asUser("ana", "/api/x"))
+
+	if !ok || id != "ana" {
+		t.Errorf("userOrReject = (%q, %v), esperado (ana, true)", id, ok)
+	}
+	if rec.Body.Len() != 0 || len(rec.Result().Header) != 0 {
+		t.Errorf("não deveria escrever nada: corpo %q, headers %v", rec.Body.String(), rec.Result().Header)
+	}
+}
+
+// Sem usuário (ou vazio), responde 401 com o login_url e devolve false: o handler PARA.
+func TestUserOrRejectWithoutUser(t *testing.T) {
+	for name, r := range map[string]*http.Request{
+		"sem usuário":           httptest.NewRequest(http.MethodGet, "/api/x", nil),
+		"usuário vazio":         asUser("", "/api/x"),
+		"só a query diz quem é": httptest.NewRequest(http.MethodGet, "/api/x?user=ana", nil),
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+
+			id, ok := userOrReject(rec, r)
+
+			if ok || id != "" {
+				t.Errorf("userOrReject = (%q, %v), esperado ('', false)", id, ok)
+			}
+			assertJSONResponse(t, rec, http.StatusUnauthorized, map[string]any{
+				"error":     "authentication required",
+				"login_url": "/login",
+			})
+		})
+	}
+}
+
 // -------------------------------------------------------------- internalError
 
 func TestInternalErrorHidesTheDetail(t *testing.T) {

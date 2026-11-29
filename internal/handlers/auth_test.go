@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jorgelzz/sgotify/internal/session"
 	"github.com/jorgelzz/sgotify/internal/spotify"
 )
 
@@ -69,15 +70,36 @@ func (f *fakeTokens) Save(_ context.Context, userID string, t spotify.Token) err
 	return nil
 }
 
+// fakeSessions é o "emissor de sessão" de brinquedo: registra para QUEM foi
+// emitida a sessão e manda um cookie reconhecível.
+type fakeSessions struct {
+	issued      []string
+	err         error
+	beforeIssue func() // gancho: roda no instante do Issue (para provar a ordem)
+}
+
+func (f *fakeSessions) Issue(w http.ResponseWriter, userID string) error {
+	if f.beforeIssue != nil {
+		f.beforeIssue()
+	}
+	if f.err != nil {
+		return f.err
+	}
+	f.issued = append(f.issued, userID)
+	http.SetCookie(w, &http.Cookie{Name: "sgotify_session", Value: "fake-session-of-" + userID})
+	return nil
+}
+
 var exchanged = spotify.Token{AccessToken: "access-123", RefreshToken: "refresh-123", ExpiresAt: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)}
 
 // newTestAuthHandler monta o handler com fakes que, por padrão, dão tudo certo
 // (a conta logada é "jorge.silva").
-func newTestAuthHandler(secure bool) (*AuthHandler, *fakeAuth, *fakeIdentity, *fakeTokens) {
+func newTestAuthHandler(secure bool) (*AuthHandler, *fakeAuth, *fakeIdentity, *fakeTokens, *fakeSessions) {
 	auth := &fakeAuth{token: exchanged}
 	identity := &fakeIdentity{id: "jorge.silva"}
 	tokens := &fakeTokens{}
-	return NewAuthHandler(auth, identity, tokens, testFrontendURL, secure), auth, identity, tokens
+	sessions := &fakeSessions{}
+	return NewAuthHandler(auth, identity, tokens, sessions, testFrontendURL, secure), auth, identity, tokens, sessions
 }
 
 // cookieByName procura um cookie na resposta (os que o servidor mandou com Set-Cookie).
@@ -101,7 +123,7 @@ func doLogin(h *AuthHandler) *httptest.ResponseRecorder {
 // O login manda o browser ao Spotify (302), com o state e o CHALLENGE (nunca o
 // verifier, que é o segredo do PKCE e só vai na troca do code).
 func TestLoginRedirectsToSpotify(t *testing.T) {
-	h, auth, _, _ := newTestAuthHandler(false)
+	h, auth, _, _, _ := newTestAuthHandler(false)
 
 	rec := doLogin(h)
 
@@ -136,7 +158,7 @@ func TestLoginRedirectsToSpotify(t *testing.T) {
 func TestLoginCookieAttributes(t *testing.T) {
 	for _, secure := range []bool{false, true} {
 		t.Run("secure="+map[bool]string{false: "false", true: "true"}[secure], func(t *testing.T) {
-			h, _, _, _ := newTestAuthHandler(secure)
+			h, _, _, _, _ := newTestAuthHandler(secure)
 
 			rec := doLogin(h)
 
@@ -168,7 +190,7 @@ func TestLoginCookieAttributes(t *testing.T) {
 // Cada login sorteia valores NOVOS (um valor fixo permitiria repetir um login
 // interceptado).
 func TestLoginUsesFreshValuesEachTime(t *testing.T) {
-	h, _, _, _ := newTestAuthHandler(false)
+	h, _, _, _, _ := newTestAuthHandler(false)
 
 	first, second := doLogin(h), doLogin(h)
 
@@ -194,7 +216,7 @@ func TestLoginRandomnessFailure(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			logs := captureLog(t)
-			h, _, _, _ := newTestAuthHandler(false)
+			h, _, _, _, _ := newTestAuthHandler(false)
 			tt.break_(h)
 
 			rec := doLogin(h)
@@ -262,12 +284,20 @@ func assertLoginCookiesCleared(t *testing.T, rec *httptest.ResponseRecorder) {
 
 // O caminho feliz, passo a passo.
 func TestCallbackSuccess(t *testing.T) {
-	h, auth, identity, tokens := newTestAuthHandler(false)
+	h, auth, identity, tokens, sessions := newTestAuthHandler(false)
 
 	rec := doCallback(h, callbackRequest(validQuery(), "the-state", "the-verifier"))
 
 	if rec.Code != http.StatusFound {
 		t.Fatalf("status = %d, esperado 302; corpo: %q", rec.Code, rec.Body.String())
+	}
+	// A sessão é emitida EM NOME do id que o Spotify devolveu, e o cookie vai na
+	// MESMA resposta do redirect.
+	if len(sessions.issued) != 1 || sessions.issued[0] != "jorge.silva" {
+		t.Errorf("sessões emitidas = %v, esperado uma só, de jorge.silva", sessions.issued)
+	}
+	if c := cookieByName(rec, "sgotify_session"); c == nil || c.Value != "fake-session-of-jorge.silva" {
+		t.Errorf("a resposta deveria levar o cookie de sessão, veio %+v", c)
 	}
 	if loc := rec.Header().Get("Location"); loc != testFrontendURL {
 		t.Errorf("Location = %q, esperado %q", loc, testFrontendURL)
@@ -290,7 +320,7 @@ func TestCallbackSuccess(t *testing.T) {
 // O dono do token vem do SPOTIFY, nunca de algo que o browser mandou: parâmetros
 // como ?user= ou ?id= (ou um redirecionamento ?next=) são ignorados.
 func TestCallbackIgnoresWhatTheBrowserClaims(t *testing.T) {
-	h, _, _, tokens := newTestAuthHandler(false)
+	h, _, _, tokens, sessions := newTestAuthHandler(false)
 	q := validQuery()
 	q.Set("user", "mallory")
 	q.Set("id", "mallory")
@@ -303,6 +333,9 @@ func TestCallbackIgnoresWhatTheBrowserClaims(t *testing.T) {
 
 	if len(tokens.saved) != 1 || tokens.saved[0].userID != "jorge.silva" {
 		t.Errorf("o token deveria ser gravado para jorge.silva (do Spotify), gravado: %+v", tokens.saved)
+	}
+	if len(sessions.issued) != 1 || sessions.issued[0] != "jorge.silva" {
+		t.Errorf("a sessão deveria ser de jorge.silva (do Spotify), emitidas: %v", sessions.issued)
 	}
 	if loc := rec.Header().Get("Location"); loc != testFrontendURL {
 		t.Errorf("Location = %q: o destino é SEMPRE o FRONTEND_URL, nunca um parâmetro da URL", loc)
@@ -358,7 +391,7 @@ func TestCallbackRejections(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			logs := captureLog(t)
-			h, auth, identity, tokens := newTestAuthHandler(false)
+			h, auth, identity, tokens, sessions := newTestAuthHandler(false)
 			if tt.setup != nil {
 				tt.setup(auth, identity, tokens)
 			}
@@ -370,6 +403,10 @@ func TestCallbackRejections(t *testing.T) {
 			}
 			if len(tokens.saved) != 0 {
 				t.Errorf("nada deveria ser gravado, gravou %+v", tokens.saved)
+			}
+			// Rejeitado = SEM sessão: nem chamada ao Issue, nem cookie de sessão na resposta.
+			if len(sessions.issued) != 0 || cookieByName(rec, "sgotify_session") != nil {
+				t.Errorf("uma rejeição não pode emitir sessão: emitidas=%v", sessions.issued)
 			}
 			if auth.exchangeCalls != tt.wantExchange {
 				t.Errorf("ExchangeCode chamado %d vez(es), esperado %d (antes das checagens, o Spotify nem é consultado)", auth.exchangeCalls, tt.wantExchange)
@@ -399,7 +436,7 @@ func TestCallbackRejections(t *testing.T) {
 // Se a identidade falha, o Save NEM é tentado (a identidade vem ANTES): um
 // usuário sem dono nunca entra no banco.
 func TestCallbackIdentityComesBeforeSave(t *testing.T) {
-	h, _, identity, tokens := newTestAuthHandler(false)
+	h, _, identity, tokens, _ := newTestAuthHandler(false)
 	identity.err = errors.New("falhou")
 
 	doCallback(h, callbackRequest(validQuery(), "the-state", "the-verifier"))
@@ -412,11 +449,77 @@ func TestCallbackIdentityComesBeforeSave(t *testing.T) {
 	}
 }
 
+// O token é gravado ANTES de a sessão ser emitida: ninguém fica "logado" sem
+// ter o token guardado (o coletor e as rotas dependem dele).
+func TestCallbackSavesTokenBeforeIssuingSession(t *testing.T) {
+	h, _, _, tokens, sessions := newTestAuthHandler(false)
+	savedWhenIssued := -1
+	sessions.beforeIssue = func() { savedWhenIssued = len(tokens.saved) }
+
+	doCallback(h, callbackRequest(validQuery(), "the-state", "the-verifier"))
+
+	if savedWhenIssued != 1 {
+		t.Errorf("no momento do Issue havia %d token(s) gravado(s), esperado 1 (o Save vem antes)", savedWhenIssued)
+	}
+}
+
+// Se emitir a sessão falha: 500 em texto simples, sem redirecionar e sem cookie
+// de sessão; o motivo vai só ao log e os cookies do login são apagados.
+func TestCallbackSessionIssueFailure(t *testing.T) {
+	logs := captureLog(t)
+	h, _, _, _, sessions := newTestAuthHandler(false)
+	sessions.err = errors.New("DETALHE-INTERNO sessao")
+
+	rec := doCallback(h, callbackRequest(validQuery(), "the-state", "the-verifier"))
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Errorf("status = %d, esperado 500", rec.Code)
+	}
+	if loc := rec.Header().Get("Location"); loc != "" {
+		t.Errorf("não pode redirecionar sem sessão, Location = %q", loc)
+	}
+	if cookieByName(rec, "sgotify_session") != nil {
+		t.Error("não pode haver cookie de sessão quando o Issue falhou")
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") {
+		t.Errorf("Content-Type = %q, esperado text/plain", ct)
+	}
+	if strings.Contains(rec.Body.String(), "DETALHE-INTERNO") {
+		t.Errorf("o corpo vazou o detalhe interno: %q", rec.Body.String())
+	}
+	if !strings.Contains(logs.String(), "DETALHE-INTERNO sessao") {
+		t.Errorf("o motivo deveria ir ao log, log: %q", logs.String())
+	}
+	assertLoginCookiesCleared(t, rec)
+}
+
+// Ponta a ponta com o Manager DE VERDADE: o cookie que o /callback emite é aceito
+// pelo próprio Manager e identifica a conta que o Spotify devolveu.
+func TestCallbackIssuesACookieTheRealManagerAccepts(t *testing.T) {
+	manager, err := session.New([]byte("0123456789abcdef0123456789abcdef"), time.Hour, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := NewAuthHandler(&fakeAuth{token: exchanged}, &fakeIdentity{id: "jorge.silva"}, &fakeTokens{}, manager, testFrontendURL, false)
+
+	rec := doCallback(h, callbackRequest(validQuery(), "the-state", "the-verifier"))
+
+	c := cookieByName(rec, "sgotify_session")
+	if c == nil {
+		t.Fatal("o /callback deveria emitir o cookie sgotify_session")
+	}
+	next := httptest.NewRequest(http.MethodGet, "/api/x", nil)
+	next.AddCookie(c)
+	if id, ok := manager.UserID(next); !ok || id != "jorge.silva" {
+		t.Errorf("o Manager leu (%q, %v) do cookie emitido, esperado (jorge.silva, true)", id, ok)
+	}
+}
+
 // Um /callback repetido (o botão "voltar", ou um atacante reutilizando a URL)
 // não funciona: os cookies foram apagados na primeira vez, então o segundo
 // pedido, sem cookies, é recusado e o Spotify não é consultado de novo.
 func TestCallbackCannotBeReplayedWithoutCookies(t *testing.T) {
-	h, auth, _, tokens := newTestAuthHandler(false)
+	h, auth, _, tokens, _ := newTestAuthHandler(false)
 
 	first := doCallback(h, callbackRequest(validQuery(), "the-state", "the-verifier"))
 	second := doCallback(h, callbackRequest(validQuery(), "", "")) // o browser já não tem os cookies

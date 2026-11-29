@@ -14,6 +14,7 @@ import (
 	"log"
 	"net/http"
 
+	"github.com/jorgelzz/sgotify/internal/session"
 	"github.com/jorgelzz/sgotify/internal/spotify"
 )
 
@@ -66,6 +67,32 @@ func upstreamError(w http.ResponseWriter, err error) {
 	}
 	log.Printf("handlers: falha ao falar com o Spotify: %v", err)
 	writeError(w, http.StatusBadGateway, "could not reach Spotify")
+}
+
+// userOrReject devolve o usuário DONO da requisição, lido SÓ do context, onde o
+// RequireSession o deixou depois de validar o cookie assinado. É a ÚNICA fonte do
+// usuário nos handlers de dados: query string, cabeçalhos e corpo nunca dizem
+// "de quem" são os dados.
+//
+// Sem usuário (ou vazio), já responde 401 com o caminho do login e devolve false:
+// o handler que chamou PARA ali (`if !ok { return }`). Isso fecha a porta mesmo se
+// alguém montar a rota sem o RequireSession.
+func userOrReject(w http.ResponseWriter, r *http.Request) (string, bool) {
+	id, ok := session.UserFrom(r.Context())
+	if !ok {
+		rejectUnauthenticated(w)
+		return "", false
+	}
+	return id, true
+}
+
+// rejectUnauthenticated responde o 401 de "sem sessão", com o login_url para o
+// front saber para onde mandar a pessoa.
+func rejectUnauthenticated(w http.ResponseWriter) {
+	writeJSON(w, http.StatusUnauthorized, map[string]string{
+		"error":     "authentication required",
+		"login_url": loginPath,
+	})
 }
 
 // internalError responde a uma falha nossa (banco, por exemplo): 500 genérico,

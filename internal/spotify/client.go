@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 )
 
 const (
@@ -34,19 +35,119 @@ const (
 	maxErrorMessage = 200
 )
 
-// Client fala com a API do Spotify (não com o login: isso é o Auth).
+// refreshTimeout é o prazo da renovação do token (a chamada ao Spotify + a
+// gravação no banco). A renovação roda SOLTA do ctx de quem pediu (veja
+// accessToken), então precisa de um prazo próprio, senão poderia travar para sempre.
+const refreshTimeout = 15 * time.Second
+
+// refresher é o que o Client precisa do login: trocar um refresh token por um
+// token novo. O *Auth satisfaz sozinho; o teste usa um falso.
+type refresher interface {
+	Refresh(ctx context.Context, refreshToken string) (Token, error)
+}
+
+// Client fala com a API do Spotify (não com o login: isso é o Auth), COMO cada
+// usuário: busca o token DA PESSOA no banco e o renova sozinho quando vence.
 type Client struct {
 	baseURL    string
 	httpClient *http.Client
+
+	auth   refresher
+	tokens TokenStore
+	locks  userLocks // um cadeado por usuário (veja userlock.go)
+	// now existe para o teste congelar o relógio.
+	now func() time.Time
 }
 
 // NewClient cria o Client com o endereço real do Spotify e um http.Client com
-// Timeout (o padrão do Go não tem limite de tempo).
-func NewClient() *Client {
+// Timeout (o padrão do Go não tem limite de tempo). auth renova tokens e tokens
+// os guarda, um por usuário. O UserID (o /me do login) não usa nenhum dos dois.
+func NewClient(auth refresher, tokens TokenStore) *Client {
 	return &Client{
 		baseURL:    defaultAPIBaseURL,
 		httpClient: &http.Client{Timeout: defaultHTTPTimeout},
+		auth:       auth,
+		tokens:     tokens,
+		now:        time.Now,
 	}
+}
+
+// accessToken devolve um access token VÁLIDO do usuário, renovando se preciso.
+//
+//  1. Lê o token do usuário. Se ainda vale, devolve (o caminho comum: sem cadeado,
+//     sem chamar o Spotify). Sem token guardado: ErrNoToken.
+//  2. Vencido (ou perto de vencer): espera a vez DESTE usuário (userLocks).
+//  3. Já com a vez, RELÊ o token: outro pedido pode ter acabado de renovar, e sem
+//     essa releitura renovaríamos duas vezes (o segundo refresh poderia até
+//     invalidar o token que o primeiro acabou de gravar).
+//  4. Renova, grava na linha DESTE usuário e devolve.
+//
+// A renovação roda solta do ctx de quem pediu: se esse pedido for cancelado no
+// meio, abandonar a renovação poderia perder um refresh token novo que o Spotify
+// já emitiu. O prazo dela é o refreshTimeout. Quem só ESPERA na fila, ao
+// contrário, desiste quando o ctx acaba.
+//
+// Se o Spotify recusa o refresh token (invalid_grant: a pessoa removeu o acesso),
+// o erro é ErrNoToken (precisa entrar de novo) e preserva a causa. Os erros nunca
+// carregam tokens.
+func (c *Client) accessToken(ctx context.Context, userID string) (string, error) {
+	if userID == "" {
+		return "", errors.New("usuário vazio")
+	}
+	if c.tokens == nil || c.auth == nil {
+		return "", errors.New("o Client não foi montado com TokenStore e renovador")
+	}
+
+	tok, err := c.tokens.Load(ctx, userID)
+	if err != nil {
+		return "", fmt.Errorf("lendo o token do usuário: %w", err)
+	}
+	if !tok.expiredAt(c.now()) {
+		return tok.AccessToken, nil
+	}
+
+	unlock, err := c.locks.lock(ctx, userID)
+	if err != nil {
+		return "", fmt.Errorf("esperando a vez de renovar o token: %w", err)
+	}
+	defer unlock()
+
+	tok, err = c.tokens.Load(ctx, userID)
+	if err != nil {
+		return "", fmt.Errorf("lendo o token do usuário: %w", err)
+	}
+	if !tok.expiredAt(c.now()) {
+		return tok.AccessToken, nil // outro pedido renovou enquanto esperávamos
+	}
+	if tok.RefreshToken == "" {
+		return "", fmt.Errorf("%w (não há refresh token guardado)", ErrNoToken)
+	}
+
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), refreshTimeout)
+	defer cancel()
+
+	fresh, err := c.auth.Refresh(rctx, tok.RefreshToken)
+	if err != nil {
+		if errors.Is(err, ErrInvalidGrant) {
+			return "", fmt.Errorf("%w (o Spotify recusou o refresh token, a pessoa precisa entrar de novo: %w)", ErrNoToken, err)
+		}
+		return "", fmt.Errorf("renovando o token do usuário: %w", err)
+	}
+	if err := c.tokens.Save(rctx, userID, fresh); err != nil {
+		return "", fmt.Errorf("guardando o token renovado: %w", err)
+	}
+	return fresh.AccessToken, nil
+}
+
+// get faz um GET na API COMO o usuário: pega o token dele (renovando se preciso) e
+// DELEGA a chamada para o getWithToken. Mesmas regras: 204 → found=false sem erro;
+// status de erro → *APIError.
+func (c *Client) get(ctx context.Context, userID, path string, query url.Values, out any) (found bool, err error) {
+	token, err := c.accessToken(ctx, userID)
+	if err != nil {
+		return false, err
+	}
+	return c.getWithToken(ctx, token, path, query, out)
 }
 
 // APIError é o erro devolvido quando o Spotify RESPONDE com status de erro.

@@ -43,7 +43,7 @@ func newAPIServer(t *testing.T, status int, body string) (*Client, *apiCall) {
 	}))
 	t.Cleanup(srv.Close)
 
-	c := NewClient()
+	c := NewClient(nil, nil)
 	c.baseURL = srv.URL
 	return c, got
 }
@@ -287,7 +287,7 @@ func TestGetWithTokenServerDown(t *testing.T) {
 
 // O http.Client padrão do Go não tem limite de tempo; o do Client precisa ter.
 func TestNewClientDefaults(t *testing.T) {
-	c := NewClient()
+	c := NewClient(nil, nil)
 
 	if c.httpClient == nil || c.httpClient.Timeout <= 0 {
 		t.Error("o http.Client do Client precisa ter Timeout maior que zero")
