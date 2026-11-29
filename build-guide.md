@@ -236,7 +236,7 @@ cada inicialização). Um `.sql` solto vira uma segunda fonte que alguém precis
 ### `internal/storage/storage_test.go` (integração)
 
 - **Por quê:** testa SQL de verdade. **Apaga linhas**, então usa banco **separado**.
-- **Dentro:** um helper `testDB(t)` que lê `TEST_DB_URL` (**só** do ambiente, nunca do `.env`); vazio → `t.Skip(...)`. Limpa as tabelas
+- **Dentro:** um helper `testDB(t)` que lê `TEST_DB_URL` (**só** do ambiente, nunca do `.env`); vazio → `t.Skip(...)`; **recusa** rodar se o nome do banco não terminar em `_test`. Limpa as tabelas
   e roda `Migrate`.
 - **Testes:** ida e volta; salvar de novo **substitui** (não duplica); `Load` de quem nunca logou → `ErrNoToken`; **isolamento**: salvar
   A e B, `Load(A)` ≠ `Load(B)`; `Users` lista os dois; `userID` vazio → erro; `Open` com porta inalcançável → erro rápido.

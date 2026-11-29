@@ -1,12 +1,19 @@
 package spotify
 
 import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"regexp"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 // base64url sem padding: só letras, dígitos, "-" e "_". É o formato que o PKCE
@@ -185,5 +192,294 @@ func TestAuthURLEscapesValues(t *testing.T) {
 	}
 	if got := q.Get("scope"); got != authScopes {
 		t.Errorf("scope = %q: o state conseguiu sobrescrever o scope", got)
+	}
+}
+
+// -------------------------------------------------- troca de code e refresh
+//
+// Estes testes NÃO falam com o Spotify: apontam o Auth para um servidor falso
+// (httptest) que devolve a resposta que o teste quiser e anota o que recebeu.
+
+// fixedNow é o "agora" de mentira do Auth nos testes: o ExpiresAt sai EXATO
+// (fixedNow + expires_in), em vez de "mais ou menos agora".
+var fixedNow = time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+
+// received guarda o que o servidor falso recebeu. O handler roda em outra
+// goroutine, então o acesso passa por um mutex.
+type received struct {
+	mu          sync.Mutex
+	calls       int
+	method      string
+	contentType string
+	form        url.Values
+}
+
+// newTokenServer sobe um servidor falso do endpoint de token que responde
+// sempre com (status, body), e devolve um Auth já apontado para ele.
+func newTokenServer(t *testing.T, status int, body string) (*Auth, *received) {
+	t.Helper()
+	got := &received{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.ParseForm() // lê o corpo "chave=valor&..." para r.PostForm
+		got.mu.Lock()
+		got.calls++
+		got.method = r.Method
+		got.contentType = r.Header.Get("Content-Type")
+		got.form = r.PostForm
+		got.mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		io.WriteString(w, body)
+	}))
+	t.Cleanup(srv.Close)
+
+	a := NewAuth("client-123", "http://127.0.0.1:8080/callback")
+	a.tokenURL = srv.URL
+	a.now = func() time.Time { return fixedNow }
+	return a, got
+}
+
+// assertForm confere que o corpo enviado tem EXATAMENTE estes campos (nem a
+// mais, nem a menos): um campo a mais, como um client_secret, seria vazamento.
+func assertForm(t *testing.T, got *received, want map[string]string) {
+	t.Helper()
+	got.mu.Lock()
+	defer got.mu.Unlock()
+
+	if got.calls != 1 {
+		t.Fatalf("o servidor recebeu %d chamadas, esperado 1", got.calls)
+	}
+	if got.method != http.MethodPost {
+		t.Errorf("método = %s, esperado POST", got.method)
+	}
+	if got.contentType != "application/x-www-form-urlencoded" {
+		t.Errorf("Content-Type = %q, esperado application/x-www-form-urlencoded", got.contentType)
+	}
+	for key, value := range want {
+		if g := got.form.Get(key); g != value {
+			t.Errorf("campo %s = %q, esperado %q", key, g, value)
+		}
+	}
+	if len(got.form) != len(want) {
+		t.Errorf("corpo com %d campos, esperado %d: %v", len(got.form), len(want), got.form)
+	}
+}
+
+const okTokenBody = `{"access_token":"AT-1","token_type":"Bearer","expires_in":3600,"refresh_token":"RT-1","scope":"user-top-read"}`
+
+// A troca do code manda os 5 campos do PKCE, e SÓ eles. Repare: não existe
+// client_secret, é justamente o que o PKCE dispensa.
+func TestExchangeCodeSendsCorrectRequest(t *testing.T) {
+	a, got := newTokenServer(t, 200, okTokenBody)
+
+	if _, err := a.ExchangeCode(context.Background(), "the-code", "the-verifier"); err != nil {
+		t.Fatalf("ExchangeCode() devolveu erro: %v", err)
+	}
+
+	assertForm(t, got, map[string]string{
+		"grant_type":    "authorization_code",
+		"code":          "the-code",
+		"redirect_uri":  "http://127.0.0.1:8080/callback",
+		"client_id":     "client-123",
+		"code_verifier": "the-verifier",
+	})
+}
+
+// A resposta vira Token: expires_in (segundos, "daqui a quanto tempo") é
+// convertido em ExpiresAt (um instante), contando a partir de "agora".
+func TestExchangeCodeReturnsToken(t *testing.T) {
+	a, _ := newTokenServer(t, 200, okTokenBody)
+
+	tok, err := a.ExchangeCode(context.Background(), "c", "v")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := Token{AccessToken: "AT-1", RefreshToken: "RT-1", ExpiresAt: fixedNow.Add(time.Hour)}
+	if tok != want {
+		t.Errorf("token = %+v, esperado %+v", tok, want)
+	}
+}
+
+// Casos de resposta ruim, compartilhados pelos testes de erro abaixo.
+type badResponse struct {
+	name    string
+	status  int
+	body    string
+	mention string   // texto que a mensagem de erro DEVE conter
+	leak    []string // textos que a mensagem de erro NÃO pode conter
+}
+
+// checkBadResponse confere o contrato de erro: o Token vem zerado, a mensagem
+// menciona o motivo e NUNCA carrega o corpo da resposta nem token (ela vai
+// parar em log).
+func checkBadResponse(t *testing.T, tok Token, err error, tt badResponse, sent ...string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("deveria dar erro, mas devolveu o token %+v", tok)
+	}
+	if tok != (Token{}) {
+		t.Errorf("com erro, o Token deveria vir zerado, veio %+v", tok)
+	}
+	if !strings.Contains(err.Error(), tt.mention) {
+		t.Errorf("o erro deveria mencionar %q, veio: %v", tt.mention, err)
+	}
+	for _, secret := range append(tt.leak, sent...) {
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("o erro vazou %q: %v", secret, err)
+		}
+	}
+}
+
+func TestExchangeCodeErrors(t *testing.T) {
+	tests := []badResponse{
+		{"status 400 (code inválido)", 400, `{"error":"invalid_grant","error_description":"Invalid authorization code"}`, "status 400 (invalid_grant)", []string{"Invalid authorization code"}},
+		{"status 400 com código de erro gigante", 400, `{"error":"` + strings.Repeat("X", 200) + `"}`, "status 400", []string{"XXXXXXXXXX"}},
+		{"status 500 com corpo qualquer", 500, `CORPO-SECRETO-DO-SERVIDOR`, "500", []string{"CORPO-SECRETO-DO-SERVIDOR"}},
+		{"status 200 com JSON quebrado", 200, `{"access_token": "AT-VAZADO"`, "", []string{"AT-VAZADO"}},
+		{"status 200 sem access_token", 200, `{"refresh_token":"RT-VAZADO","expires_in":3600}`, "access_token", []string{"RT-VAZADO"}},
+		{"status 200 sem refresh_token", 200, `{"access_token":"AT-VAZADO","expires_in":3600}`, "refresh_token", []string{"AT-VAZADO"}},
+		{"status 200 com expires_in zero", 200, `{"access_token":"AT-VAZADO","refresh_token":"RT-VAZADO","expires_in":0}`, "expires_in", []string{"AT-VAZADO", "RT-VAZADO"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a, _ := newTokenServer(t, tt.status, tt.body)
+
+			tok, err := a.ExchangeCode(context.Background(), "the-code", "the-verifier")
+
+			checkBadResponse(t, tok, err, tt, "the-verifier")
+		})
+	}
+}
+
+// O refresh manda 3 campos: sem code, sem verifier, sem redirect.
+func TestRefreshSendsCorrectRequest(t *testing.T) {
+	a, got := newTokenServer(t, 200, okTokenBody)
+
+	if _, err := a.Refresh(context.Background(), "old-refresh"); err != nil {
+		t.Fatalf("Refresh() devolveu erro: %v", err)
+	}
+
+	assertForm(t, got, map[string]string{
+		"grant_type":    "refresh_token",
+		"refresh_token": "old-refresh",
+		"client_id":     "client-123",
+	})
+}
+
+// Quando o Spotify manda um refresh token novo, usamos o novo.
+func TestRefreshUsesNewRefreshTokenWhenProvided(t *testing.T) {
+	a, _ := newTokenServer(t, 200, okTokenBody) // traz refresh_token "RT-1"
+
+	tok, err := a.Refresh(context.Background(), "old-refresh")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := Token{AccessToken: "AT-1", RefreshToken: "RT-1", ExpiresAt: fixedNow.Add(time.Hour)}
+	if tok != want {
+		t.Errorf("token = %+v, esperado %+v", tok, want)
+	}
+}
+
+// Quando a resposta NÃO traz refresh token (o Spotify costuma omitir), o antigo
+// continua valendo e PRECISA ser mantido: se o Token voltasse com RefreshToken
+// vazio, o usuário perderia a sessão na primeira renovação.
+func TestRefreshKeepsOldRefreshTokenWhenOmitted(t *testing.T) {
+	a, _ := newTokenServer(t, 200, `{"access_token":"AT-2","token_type":"Bearer","expires_in":1800}`)
+
+	tok, err := a.Refresh(context.Background(), "old-refresh")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := Token{AccessToken: "AT-2", RefreshToken: "old-refresh", ExpiresAt: fixedNow.Add(30 * time.Minute)}
+	if tok != want {
+		t.Errorf("token = %+v, esperado %+v", tok, want)
+	}
+}
+
+func TestRefreshErrors(t *testing.T) {
+	tests := []badResponse{
+		{"refresh token revogado (400)", 400, `{"error":"invalid_grant","error_description":"Refresh token revoked"}`, "status 400 (invalid_grant)", []string{"Refresh token revoked"}},
+		{"status 503", 503, `CORPO-SECRETO-DO-SERVIDOR`, "503", []string{"CORPO-SECRETO-DO-SERVIDOR"}},
+		{"status 200 sem access_token", 200, `{"expires_in":3600,"refresh_token":"RT-VAZADO"}`, "access_token", []string{"RT-VAZADO"}},
+		{"status 200 com expires_in negativo", 200, `{"access_token":"AT-VAZADO","expires_in":-1}`, "expires_in", []string{"AT-VAZADO"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a, _ := newTokenServer(t, tt.status, tt.body)
+
+			tok, err := a.Refresh(context.Background(), "old-refresh")
+
+			// O refresh token que ENVIAMOS também não pode aparecer no erro.
+			checkBadResponse(t, tok, err, tt, "old-refresh")
+		})
+	}
+}
+
+// O ctx comanda a chamada: se já foi cancelado, a requisição nem sai, e o erro
+// "embrulha" context.Canceled (errors.Is reconhece), para quem chama saber o motivo.
+func TestExchangeCodeAndRefreshRespectContext(t *testing.T) {
+	a, got := newTokenServer(t, 200, okTokenBody)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, err := a.ExchangeCode(ctx, "c", "v"); !errors.Is(err, context.Canceled) {
+		t.Errorf("ExchangeCode com ctx cancelado: err = %v, esperado context.Canceled", err)
+	}
+	if _, err := a.Refresh(ctx, "r"); !errors.Is(err, context.Canceled) {
+		t.Errorf("Refresh com ctx cancelado: err = %v, esperado context.Canceled", err)
+	}
+
+	got.mu.Lock()
+	defer got.mu.Unlock()
+	if got.calls != 0 {
+		t.Errorf("o servidor recebeu %d chamadas com o ctx já cancelado, esperado 0", got.calls)
+	}
+}
+
+// Servidor fora do ar vira erro (e não pânico nem token vazio "com sucesso").
+func TestExchangeCodeAndRefreshServerDown(t *testing.T) {
+	a, _ := newTokenServer(t, 200, okTokenBody)
+	// Sobe e derruba um servidor: o endereço dele passa a não ter ninguém.
+	down := httptest.NewServer(http.NotFoundHandler())
+	a.tokenURL = down.URL
+	down.Close()
+
+	if _, err := a.ExchangeCode(context.Background(), "c", "v"); err == nil {
+		t.Error("com o servidor fora do ar, ExchangeCode deveria devolver erro")
+	}
+	if _, err := a.Refresh(context.Background(), "r"); err == nil {
+		t.Error("com o servidor fora do ar, Refresh deveria devolver erro")
+	}
+}
+
+// O http.Client padrão do Go NÃO tem limite de tempo: um Spotify que não
+// responde travaria a goroutine para sempre. O Auth de verdade precisa de Timeout.
+func TestNewAuthDefaults(t *testing.T) {
+	a := NewAuth("c", "http://127.0.0.1:8080/callback")
+
+	if a.httpClient == nil || a.httpClient.Timeout <= 0 {
+		t.Error("o http.Client do Auth precisa ter Timeout maior que zero")
+	}
+	if a.tokenURL != "https://accounts.spotify.com/api/token" {
+		t.Errorf("tokenURL = %q", a.tokenURL)
+	}
+	if a.now == nil {
+		t.Error("o Auth precisa de um relógio (now) preenchido")
+	}
+}
+
+// Uma resposta absurdamente grande é recusada: o Auth lê no máximo 1 MiB, para
+// um servidor defeituoso (ou malicioso) não conseguir encher a memória. Aqui o
+// JSON seria VÁLIDO se lido por inteiro (2 MiB num campo); só o limite o derruba.
+func TestExchangeCodeRejectsHugeResponse(t *testing.T) {
+	huge := `{"access_token":"` + strings.Repeat("A", 2<<20) + `","refresh_token":"r","expires_in":3600}`
+	a, _ := newTokenServer(t, 200, huge)
+
+	if _, err := a.ExchangeCode(context.Background(), "c", "v"); err == nil {
+		t.Error("uma resposta de 2 MiB deveria ser recusada")
 	}
 }
