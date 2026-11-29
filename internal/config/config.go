@@ -1,3 +1,11 @@
+// ORDEM DE CRIAÇÃO: 1ª (Etapa 1: configuração)
+//
+// POR QUE EXISTE:
+//
+//	Sem este pacote, cada parte do programa chamaria os.Getenv por conta própria
+//	e um valor errado só explodiria no meio de uma requisição. Aqui lê-se TUDO
+//	uma vez, na partida, valida e entrega uma struct pronta. Não depende de
+//	nenhum outro pacote do projeto (todos dependem dele), por isso vem primeiro.
 package config
 
 import (
@@ -6,19 +14,26 @@ import (
 	"os"
 	"strconv"
 	"time"
+	_ "time/tzdata" // embute o banco de fusos no binário (o Windows não traz um)
 
 	"github.com/joho/godotenv"
 )
 
+// Config reúne tudo o que o programa lê do ambiente. É preenchida por Load, uma
+// vez, e depois só é lida: ninguém a altera.
 type Config struct {
-	ClientID               string
-	PORT                   string
-	SessionSecret          string
-	FrontendURL            string
-	CorsAllowedOrigin      string
-	TIMEZONE               *time.Location
-	CollectIntervalMinutes time.Duration
-	DBURL                  string
+	// Obrigatórias (sem padrão: o Load recusa se faltarem).
+	ClientID      string // SPOTIFY_CLIENT_ID: id público do app (com PKCE não há client secret)
+	DBURL         string // DB_URL: conexão com o PostgreSQL
+	SessionSecret string // SESSION_SECRET: chave que assina o cookie de sessão
+
+	// Opcionais (têm padrão).
+	RedirectURI       string         // SPOTIFY_REDIRECT_URI: idêntico ao cadastrado no dashboard
+	Port              string         // PORT: porta do servidor
+	FrontendURL       string         // FRONTEND_URL: para onde o /callback leva o browser
+	CORSAllowedOrigin string         // CORS_ALLOWED_ORIGIN: origem liberada no CORS
+	Timezone          *time.Location // TIMEZONE: decide "em que dia" cada música foi ouvida
+	CollectInterval   time.Duration  // COLLECT_INTERVAL_MINUTES: período do coletor
 }
 
 // Load monta a Config a partir das variáveis de ambiente. Antes de ler qualquer
@@ -26,57 +41,78 @@ type Config struct {
 // funciona em desenvolvimento (com .env) e em produção (variáveis exportadas).
 //
 // A leitura do arquivo é feita pela biblioteca godotenv. Duas propriedades dela
-// que o sistema usa (e que os testes abaixo garantem):
+// que o sistema usa (e que os testes garantem):
 //   - godotenv.Load NÃO sobrescreve variável que já existe no ambiente, então o
 //     que foi exportado no terminal continua mandando mais que o arquivo;
 //   - arquivo inexistente devolve um erro "not exist", que aqui NÃO é problema
 //     (em produção não há .env); qualquer outro erro é.
+//
+// Todo erro cita o NOME da variável, e nunca o valor das secretas (SESSION_SECRET,
+// DB_URL): mensagens de erro vão parar em logs.
 func Load() (Config, error) {
 	if err := godotenv.Load(); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return Config{}, fmt.Errorf("carregando .env: %w", err)
 	}
 
-	tz := os.Getenv("TIMEZONE")
-	if tz == "" {
-		tz = "America/Sao_Paulo"
+	// Obrigatórias: se faltar uma, não há padrão que sirva.
+	clientID, err := requireEnv("SPOTIFY_CLIENT_ID")
+	if err != nil {
+		return Config{}, err
 	}
+	dbURL, err := requireEnv("DB_URL")
+	if err != nil {
+		return Config{}, err
+	}
+	sessionSecret, err := requireEnv("SESSION_SECRET")
+	if err != nil {
+		return Config{}, err
+	}
+
+	// Opcionais que precisam ser convertidas/validadas.
+	tz := getEnv("TIMEZONE", "America/Sao_Paulo")
 	loc, err := time.LoadLocation(tz)
 	if err != nil {
 		return Config{}, fmt.Errorf("TIMEZONE inválido %q: %w", tz, err)
 	}
 
-	intervalStr := os.Getenv("COLLECT_INTERVAL_MINUTES")
-	if intervalStr == "" {
-		intervalStr = "20"
-	}
-	interval, err := strconv.Atoi(intervalStr)
+	intervalStr := getEnv("COLLECT_INTERVAL_MINUTES", "20")
+	minutes, err := strconv.Atoi(intervalStr)
 	if err != nil {
-		return Config{}, fmt.Errorf("COLLECT_INTERVAL_MINUTES inválido %q: %w", intervalStr, err)
+		return Config{}, fmt.Errorf("COLLECT_INTERVAL_MINUTES inválido %q (use um número inteiro de minutos): %w", intervalStr, err)
 	}
-	if interval <= 0 {
+	if minutes <= 0 { // o time.NewTicker entra em pânico com zero ou negativo
 		return Config{}, fmt.Errorf("COLLECT_INTERVAL_MINUTES deve ser maior que zero, recebi %q", intervalStr)
 	}
 
-	if os.Getenv("SPOTIFY_CLIENT_ID") == "" {
-		return Config{}, fmt.Errorf("SPOTIFY_CLIENT_ID é obrigatória (veja o .env.example)")
-	}
-	if os.Getenv("DB_URL") == "" {
-		return Config{}, fmt.Errorf("DB_URL é obrigatória (veja o .env.example)")
-	}
-	if os.Getenv("SESSION_SECRET") == "" {
-		return Config{}, fmt.Errorf("SESSION_SECRET é obrigatória (veja o .env.example)")
-	}
+	return Config{
+		ClientID:          clientID,
+		DBURL:             dbURL,
+		SessionSecret:     sessionSecret,
+		RedirectURI:       getEnv("SPOTIFY_REDIRECT_URI", "http://127.0.0.1:8080/callback"),
+		Port:              getEnv("PORT", "8080"),
+		FrontendURL:       getEnv("FRONTEND_URL", "http://127.0.0.1:5173"),
+		CORSAllowedOrigin: getEnv("CORS_ALLOWED_ORIGIN", "http://127.0.0.1:5173"),
+		Timezone:          loc,
+		CollectInterval:   time.Duration(minutes) * time.Minute,
+	}, nil
+}
 
-	c := &Config{
-		ClientID:               os.Getenv("SPOTIFY_CLIENT_ID"),
-		PORT:                   os.Getenv("PORT"),
-		SessionSecret:          os.Getenv("SESSION_SECRET"),
-		FrontendURL:            os.Getenv("FRONTEND_URL"),
-		CorsAllowedOrigin:      os.Getenv("CORS_ALLOWED_ORIGIN"),
-		TIMEZONE:               loc,
-		CollectIntervalMinutes: time.Duration(interval) * time.Minute,
-		DBURL:                  os.Getenv("DB_URL"),
+// getEnv devolve o valor da variável, ou o padrão se ela estiver vazia ou ausente.
+// É o ÚNICO lugar onde "padrão" é decidido: assim o .env.example e o código não
+// ficam dizendo coisas diferentes sem ninguém notar.
+func getEnv(key, fallback string) string {
+	if value := os.Getenv(key); value != "" {
+		return value
 	}
+	return fallback
+}
 
-	return *c, nil
+// requireEnv devolve o valor da variável obrigatória, ou um erro que cita o NOME
+// dela (nunca o valor) se estiver vazia ou ausente.
+func requireEnv(key string) (string, error) {
+	value := os.Getenv(key)
+	if value == "" {
+		return "", fmt.Errorf("%s é obrigatória (veja o .env.example)", key)
+	}
+	return value, nil
 }

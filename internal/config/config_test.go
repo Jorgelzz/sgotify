@@ -5,65 +5,158 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
-func TestLoad(t *testing.T) {
-	// Prepara o ambiente
-	originalEnv := os.Getenv("SPOTIFY_CLIENT_ID")
-	defer os.Setenv("SPOTIFY_CLIENT_ID", originalEnv) // restaura o valor original
+// Todas as variáveis opcionais. O setValidEnv zera TODAS, para que nenhum valor
+// do seu terminal vaze para dentro dos testes e os "padrões" sejam testados de verdade.
+var optionalVars = []string{
+	"SPOTIFY_REDIRECT_URI", "PORT", "FRONTEND_URL", "CORS_ALLOWED_ORIGIN",
+	"TIMEZONE", "COLLECT_INTERVAL_MINUTES",
+}
 
-	t.Setenv("SPOTIFY_CLIENT_ID", "")
-	t.Setenv("DB_URL", "x")
-	t.Setenv("SESSION_SECRET", "x")
+// setValidEnv monta o ambiente mínimo válido: as 3 obrigatórias preenchidas, as
+// opcionais ausentes e uma pasta SEM .env (para o Load não ler o seu .env real).
+// Cada teste parte daqui e muda só o que quer testar.
+func setValidEnv(t *testing.T) {
+	t.Helper()
+	inDirWithEnvFile(t, "")
+	t.Setenv("SPOTIFY_CLIENT_ID", "client-123")
+	t.Setenv("DB_URL", "postgres://u:p@localhost:5432/db")
+	t.Setenv("SESSION_SECRET", "segredo")
+	clearEnv(t, optionalVars...)
+}
 
-	_, err := Load()
-	if err == nil {
-		t.Errorf("Esperado um retorno de erro pois o client está vazio %v", err)
+// Sem nenhuma opcional, cada campo recebe o seu padrão (o mesmo do .env.example).
+func TestLoadDefaults(t *testing.T) {
+	setValidEnv(t)
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() devolveu erro: %v", err)
 	}
-	t.Run("TestLoadSucesso", func(t *testing.T) {
-		// Prepara o ambiente
-		originalEnv := os.Getenv("SPOTIFY_CLIENT_ID")
-		defer os.Setenv("SPOTIFY_CLIENT_ID", originalEnv) // restaura o valor original
 
-		t.Setenv("SPOTIFY_CLIENT_ID", "123")
-		t.Setenv("DB_URL", "x")
-		t.Setenv("SESSION_SECRET", "x")
+	// As três obrigatórias vêm do ambiente, sem alteração.
+	if cfg.ClientID != "client-123" {
+		t.Errorf("ClientID = %q", cfg.ClientID)
+	}
+	if cfg.DBURL != "postgres://u:p@localhost:5432/db" {
+		t.Errorf("DBURL = %q", cfg.DBURL)
+	}
+	if cfg.SessionSecret != "segredo" {
+		t.Errorf("SessionSecret = %q", cfg.SessionSecret)
+	}
 
-		_, err := Load()
-		if err != nil {
-			t.Errorf("Não esperava um erro %v", err)
-		}
-	})
+	// Os padrões.
+	if cfg.RedirectURI != "http://127.0.0.1:8080/callback" {
+		t.Errorf("RedirectURI = %q", cfg.RedirectURI)
+	}
+	if cfg.Port != "8080" {
+		t.Errorf("Port = %q", cfg.Port)
+	}
+	if cfg.FrontendURL != "http://127.0.0.1:5173" {
+		t.Errorf("FrontendURL = %q", cfg.FrontendURL)
+	}
+	if cfg.CORSAllowedOrigin != "http://127.0.0.1:5173" {
+		t.Errorf("CORSAllowedOrigin = %q", cfg.CORSAllowedOrigin)
+	}
+	if cfg.Timezone == nil || cfg.Timezone.String() != "America/Sao_Paulo" {
+		t.Errorf("Timezone = %v", cfg.Timezone)
+	}
+	if cfg.CollectInterval != 20*time.Minute {
+		t.Errorf("CollectInterval = %v, esperado 20m", cfg.CollectInterval)
+	}
+}
 
-	t.Run("TestLoadDataBase", func(t *testing.T) {
+// Cada opcional, quando definida, vence o padrão e chega ao campo certo. Valores
+// todos DIFERENTES entre si: assim, dois campos trocados no Load não passam batido.
+func TestLoadCustomValues(t *testing.T) {
+	setValidEnv(t)
+	t.Setenv("SPOTIFY_REDIRECT_URI", "http://127.0.0.1:9000/cb")
+	t.Setenv("PORT", "9000")
+	t.Setenv("FRONTEND_URL", "http://127.0.0.1:3000")
+	t.Setenv("CORS_ALLOWED_ORIGIN", "http://127.0.0.1:3001")
+	t.Setenv("TIMEZONE", "UTC")
+	t.Setenv("COLLECT_INTERVAL_MINUTES", "5")
 
-		originalEnv := os.Getenv("DB_URL")
-		defer os.Setenv("DB_URL", originalEnv)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() devolveu erro: %v", err)
+	}
 
-		t.Setenv("SPOTIFY_CLIENT_ID", "123")
-		t.Setenv("DB_URL", "")
-		t.Setenv("SESSION_SECRET", "x")
+	if cfg.RedirectURI != "http://127.0.0.1:9000/cb" {
+		t.Errorf("RedirectURI = %q", cfg.RedirectURI)
+	}
+	if cfg.Port != "9000" {
+		t.Errorf("Port = %q", cfg.Port)
+	}
+	if cfg.FrontendURL != "http://127.0.0.1:3000" {
+		t.Errorf("FrontendURL = %q", cfg.FrontendURL)
+	}
+	if cfg.CORSAllowedOrigin != "http://127.0.0.1:3001" {
+		t.Errorf("CORSAllowedOrigin = %q", cfg.CORSAllowedOrigin)
+	}
+	if cfg.Timezone.String() != "UTC" {
+		t.Errorf("Timezone = %v", cfg.Timezone)
+	}
+	if cfg.CollectInterval != 5*time.Minute {
+		t.Errorf("CollectInterval = %v, esperado 5m", cfg.CollectInterval)
+	}
+}
 
-		_, err := Load()
-		if err == nil {
-			t.Errorf("Não esperava um erro %v", err)
-		}
-	})
-	t.Run("TestLoadSessionStorage", func(t *testing.T) {
+// Cada obrigatória ausente é recusada, e o erro CITA O NOME da variável: é isso
+// que diz a quem está configurando o que falta (um teste só com "deu erro"
+// deixaria passar uma mensagem trocada, como "DB_URL é obrigatória" para o
+// SESSION_SECRET).
+func TestLoadRequiredVariableMissing(t *testing.T) {
+	for _, name := range []string{"SPOTIFY_CLIENT_ID", "DB_URL", "SESSION_SECRET"} {
+		t.Run(name, func(t *testing.T) {
+			setValidEnv(t)
+			t.Setenv(name, "")
 
-		originalEnv := os.Getenv("SESSION_SECRET")
-		defer os.Setenv("SESSION_SECRET", originalEnv)
+			_, err := Load()
+			if err == nil {
+				t.Fatalf("sem %s, Load() deveria falhar", name)
+			}
+			if !strings.Contains(err.Error(), name) {
+				t.Errorf("o erro deveria citar %s, veio: %v", name, err)
+			}
+		})
+	}
+}
 
-		t.Setenv("SPOTIFY_CLIENT_ID", "123")
-		t.Setenv("DB_URL", "x")
-		t.Setenv("SESSION_SECRET", "")
+// Valores inválidos nas opcionais também são recusados, citando a variável, e a
+// mensagem de erro NUNCA pode carregar os segredos (ficam em logs).
+func TestLoadInvalidValues(t *testing.T) {
+	tests := []struct {
+		name  string // nome da variável
+		value string
+	}{
+		{"COLLECT_INTERVAL_MINUTES", "abc"},
+		{"COLLECT_INTERVAL_MINUTES", "0"},
+		{"COLLECT_INTERVAL_MINUTES", "-5"},
+		{"COLLECT_INTERVAL_MINUTES", "20s"},
+		{"TIMEZONE", "Marte/Olimpo"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name+"="+tt.value, func(t *testing.T) {
+			setValidEnv(t)
+			t.Setenv(tt.name, tt.value)
 
-		_, err := Load()
-		if err == nil {
-			t.Errorf("Não esperava um erro %v", err)
-		}
-	})
-
+			_, err := Load()
+			if err == nil {
+				t.Fatalf("%s=%q deveria ser recusado", tt.name, tt.value)
+			}
+			if !strings.Contains(err.Error(), tt.name) {
+				t.Errorf("o erro deveria citar %s, veio: %v", tt.name, err)
+			}
+			for _, secret := range []string{"segredo", "u:p@"} {
+				if strings.Contains(err.Error(), secret) {
+					t.Errorf("o erro vazou um segredo (%q): %v", secret, err)
+				}
+			}
+		})
+	}
 }
 
 // ------------------------------------------------------------ leitura do .env
