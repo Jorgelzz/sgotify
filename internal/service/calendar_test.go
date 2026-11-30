@@ -289,7 +289,7 @@ func TestNewCalendarServicePanicsWithoutTimezone(t *testing.T) {
 	NewCalendarService(newFakePlays(), nil)
 }
 
-// O formato JSON: date, name, artist, image e plays. O ID da faixa não sai.
+// O formato JSON: date, track, artist, image e plays (como o guide-structure §7). O ID da faixa não sai.
 func TestDayTopJSONKeys(t *testing.T) {
 	raw, err := json.Marshal(DayTop{Date: "2026-11-05", TrackID: "id-secreto", Name: "N", Artist: "A", ImageURL: "I", Plays: 2})
 	if err != nil {
@@ -304,7 +304,7 @@ func TestDayTopJSONKeys(t *testing.T) {
 		got = append(got, k)
 	}
 	slices.Sort(got)
-	if want := []string{"artist", "date", "image", "name", "plays"}; !slices.Equal(got, want) {
+	if want := []string{"artist", "date", "image", "plays", "track"}; !slices.Equal(got, want) {
 		t.Errorf("chaves = %v, esperado %v", got, want)
 	}
 	if strings.Contains(string(raw), "id-secreto") {

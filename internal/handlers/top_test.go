@@ -86,7 +86,7 @@ func TestTopWeekLimit(t *testing.T) {
 	}
 }
 
-// O formato: {"tracks": [{name, artist, image, plays}, ...]} na ordem do service.
+// O formato: {"tracks": [{track, artist, image, plays}, ...]} na ordem do service.
 // O ID da faixa NÃO aparece.
 func TestTopWeekResponseShape(t *testing.T) {
 	svc := &fakeTop{tracks: twoTracks}
@@ -108,7 +108,7 @@ func TestTopWeekResponseShape(t *testing.T) {
 		t.Fatalf("tracks = %v, esperado uma lista com 2 faixas", body["tracks"])
 	}
 	first, _ := tracks[0].(map[string]any)
-	want := map[string]any{"name": "Get Lucky", "artist": "Daft Punk", "image": "https://img/1", "plays": float64(7)}
+	want := map[string]any{"track": "Get Lucky", "artist": "Daft Punk", "image": "https://img/1", "plays": float64(7)}
 	if len(first) != len(want) {
 		t.Errorf("1ª faixa = %v, esperado exatamente %v", first, want)
 	}
@@ -117,7 +117,7 @@ func TestTopWeekResponseShape(t *testing.T) {
 			t.Errorf("1ª faixa[%q] = %v, esperado %v", k, first[k], v)
 		}
 	}
-	if second, _ := tracks[1].(map[string]any); second["name"] != "One More Time" {
+	if second, _ := tracks[1].(map[string]any); second["track"] != "One More Time" {
 		t.Errorf("a ordem do service não foi mantida: %v", tracks)
 	}
 	if raw := rec.Body.String(); strings.Contains(raw, "id-secreto") || strings.Contains(strings.ToLower(raw), "track_id") {

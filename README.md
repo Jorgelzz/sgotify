@@ -16,7 +16,13 @@
 
 ---
 
-## 0. Status: recomeçando do zero
+## 0. Status
+
+**Etapas 0 a 13 concluídas** (novembro de 2026): login, sessão, música atual (com cache e limite por usuário), coletor do histórico,
+top da semana e calendário, com desligamento educado. Falta só a verificação com uma **segunda conta** (veja a etapa 13 do
+[build-guide.md](build-guide.md)) e os estudos listados como "fora de propósito".
+
+### Recomeço do zero
 
 O projeto teve uma primeira versão completa, que foi **apagada de propósito** para ser reescrita do zero, à mão, etapa por etapa.
 O código dela não foi guardado (o histórico do Git também recomeçou do zero).
@@ -41,7 +47,8 @@ Regras de estudo:
 
 - **Sem framework web** (nada de Gin, Echo etc.): rotas, handlers e middlewares com o `net/http` para aprender como funciona por baixo.
 - Bibliotecas que só **facilitam tarefas de apoio** (ler `.env`, falar com o PostgreSQL) são bem-vindas e devem ser usadas, em vez de
-  reescrever o que já existe. Hoje: `github.com/jackc/pgx/v5` (driver do PostgreSQL) e `github.com/joho/godotenv` (leitura do `.env`).
+  reescrever o que já existe. Hoje: `github.com/jackc/pgx/v5` (driver do PostgreSQL), `github.com/joho/godotenv` (leitura do `.env`) e
+  `golang.org/x/time/rate` (o balde de fichas do limite por usuário).
 - Cada arquivo tem, no topo, a ordem de criação e o motivo de existir. Cada função tem comentário **colado** nela (sem linha em
   branco entre os dois), para o `go doc` mostrar a descrição.
 - O código é escrito **por mim**, etapa por etapa. Ajuda externa (pessoas, IA) serve para **explicar, revisar e apontar erros**,

@@ -7,9 +7,10 @@
 //	propósito: só "monta as peças e liga" (injeção de dependências). Nenhuma lógica
 //	mora aqui; ela fica em internal/.
 //
-//	VERSÃO PROVISÓRIA: liga configuração, banco, sessão, login, CORS, log, a música
-//	atual com cache e limite por usuário, e o coletor do histórico. Ainda faltam as
-//	rotas de top da semana e calendário (etapas 11 e 12). A etapa 13 fecha a montagem.
+//	VERSÃO FINAL (etapa 13): liga configuração, banco, sessão, login, CORS, log, as
+//	três rotas de dados (música atual com cache, top da semana e calendário) atrás
+//	da sessão e do limite por usuário, e o coletor do histórico, com desligamento
+//	educado (Ctrl+C espera o servidor e o coletor antes de fechar o banco).
 //
 // "package main" é o que diz ao Go que isto é um PROGRAMA executável (e não uma
 // biblioteca): só o pacote main, com uma função main(), vira um binário.

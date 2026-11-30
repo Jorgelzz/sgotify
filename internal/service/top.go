@@ -35,7 +35,7 @@ type TrackCount struct {
 	// TrackID é só para uso interno (agrupar, desempatar). O `json:"-"` o tira do
 	// JSON: um campo exportado SEM tag sairia como "TrackID".
 	TrackID  string `json:"-"`
-	Name     string `json:"name"`
+	Name     string `json:"track"` // "track", como no now-playing (contrato do guide-structure §7)
 	Artist   string `json:"artist"`
 	ImageURL string `json:"image"`
 	Plays    int    `json:"plays"`

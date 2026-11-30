@@ -29,7 +29,7 @@ type DayTop struct {
 	Date string `json:"date"` // o dia, no fuso configurado (AAAA-MM-DD)
 	// TrackID é só para uso interno; o `json:"-"` o tira do JSON.
 	TrackID  string `json:"-"`
-	Name     string `json:"name"`
+	Name     string `json:"track"` // "track", como no now-playing (contrato do guide-structure §7)
 	Artist   string `json:"artist"`
 	ImageURL string `json:"image"`
 	Plays    int    `json:"plays"`

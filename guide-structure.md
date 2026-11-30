@@ -303,20 +303,27 @@ cliente mandar `?user=...`, é ignorado.
 
 | Rota | Sucesso | Erros |
 |---|---|---|
-| `/api/now-playing` | `{"playing":true,"track","artist","image","progress_ms","duration_ms"}`; nada tocando **ou pausado**: só `{"playing":false}` | `401` sem sessão ou sem token do Spotify; `502` se o Spotify falhar |
-| `/api/top-week?limit=10` | `{"tracks":[{"track","artist","image","plays"}]}`; `limit` padrão 10, máximo 50 | `400` se `limit` não for inteiro de 1 a 50; `500` se o banco falhar |
+| `/api/now-playing` | `{"playing":true,"track","artist","image","progress_ms","duration_ms"}`; nada tocando **ou pausado**: só `{"playing":false}`. Cache de 2 s por usuário | `401` sem sessão ou sem token do Spotify; `502` se o Spotify falhar |
+| `/api/top-week?limit=10` | `{"tracks":[{"track","artist","image","plays"}]}`; `limit` padrão 10, máximo 50; empate → a tocada mais recentemente | `400` se `limit` não for inteiro de 1 a 50; `500` se o banco falhar |
 | `/api/calendar?month=2026-11` | `{"month":"2026-11","days":[{"date","track","artist","image","plays"}]}`; dias sem plays **não aparecem**; sem `month`, vale o mês atual no fuso configurado | `400` se `month` não for `AAAA-MM`; `500` se o banco falhar |
+
+**Limite por usuário nas `/api/*`:** 5 pedidos por segundo, com rajada de 10. Passou disso: `429` com `{"error":"too many requests"}` e
+`Retry-After` (segundos inteiros, arredondado para cima, mínimo 1). A ordem é **sessão primeiro, limite depois** (`server.Protected`):
+anônimos e cookies forjados levam `401` sem tocar no limitador. A chave é o usuário do cookie assinado, nunca o IP. O limitador vive em
+memória: vale para um processo só.
 | `/callback` | `302` para `FRONTEND_URL` | `400` (login cancelado, cookies/state/code inválidos), `502` (Spotify falhou), `500`; texto simples |
 | `POST /logout` | `204` sem corpo, com `Set-Cookie` que apaga a sessão (também com cookie vencido ou adulterado) | `405` se não for `POST` |
 
 Corpos de erro da API: `{"error":"..."}`. Detalhes internos vão só para o log. Listas vazias saem como `[]`, nunca `null`. IDs internos
 (ex.: `track_id`) não vazam nas respostas.
 
-**Regra do calendário:** por dia, conta os plays do usuário por música; vence quem tem mais; empate → a tocada mais recentemente. O "dia"
+**Regra do calendário:** por dia, conta os plays do usuário por música; vence quem tem mais; empate → a tocada mais recentemente; empate
+total → o id da faixa (para o resultado ser sempre o mesmo). É o mesmo critério do top (`service.byMostListened`). O "dia"
 é calculado no **fuso configurado** (`America/Sao_Paulo` por padrão), porque o `played_at` do Spotify vem em UTC e uma música das 22h
 cairia no dia seguinte.
 
-**Regra do top da semana:** os últimos 7 dias do histórico do usuário, contando plays por música.
+**Regra do top da semana:** os últimos 7 dias do histórico do usuário (`[agora − 168 h, agora)`), contando plays por música; nome,
+artista e capa vêm do play mais recente da faixa.
 
 ---
 
@@ -367,7 +374,8 @@ sgotify/
     │   ├── auth.go                 PKCE, URL de login, troca de code, refresh
     │   ├── token.go                Token, Expired, interface TokenStore (por usuário)
     │   ├── types.go                Track, Artist, Album, Image
-    │   ├── client.go               get (token do usuário) / getWithToken (token pronto), refresh com mutex por usuário
+    │   ├── client.go               get (token do usuário) / getWithToken (token pronto), refresh com trava por usuário
+    │   ├── userlock.go             trava por usuário que respeita o ctx (canal, não sync.Mutex)
     │   ├── me.go                   GET /me: de quem é este token?
     │   ├── player.go               currently-playing
     │   └── history.go              recently-played
@@ -379,14 +387,16 @@ sgotify/
     ├── session/
     │   └── session.go              Issue / UserID / Clear (cookie) + WithUser / UserFrom (context)
     ├── server/
-    │   ├── server.go               rotas (mux) + sessão em /api/*
-    │   └── middleware.go           CORS, Logger, RequireSession
+    │   ├── server.go               rotas (mux) + Protect nas /api/*
+    │   └── middleware.go           SecurityHeaders, CORS, Logger, RequireSession, LimitPerUser, Protected
+    ├── ratelimit/
+    │   └── ratelimit.go            balde de fichas por usuário (golang.org/x/time/rate)
     ├── handlers/                   (HTTP ⇄ Go)
     │   ├── json.go                 writeJSON, erros padronizados, usuário do context
     │   ├── health.go, auth.go, nowplaying.go, top.go, calendar.go
     ├── service/                    (regras de negócio)
     │   ├── service.go              ErrNoUser
-    │   ├── nowplaying.go, top.go, calendar.go
+    │   ├── nowplaying.go, nowplaying_cache.go (cache curto por usuário), top.go, calendar.go
     └── collector/
         └── collector.go            goroutine que coleta o histórico de cada usuário
 ```
@@ -494,11 +504,15 @@ type Store interface {
   - `get(ctx, userID, path, query, out)`: busca o token **daquele usuário** (renovando se preciso) e delega para `getWithToken`.
 - **Renovação:** o access token vale ~1h. Quando expira, o client usa o refresh token **daquele usuário** e grava o novo **na linha
   dele**, sem novo login. É isso que deixa o coletor rodar sozinho.
-- **Mutex por usuário:** handler e coletor podem precisar renovar o token da **mesma** pessoa ao mesmo tempo; um mutex evita duas
-  renovações. Ele é **por usuário** (um `map[string]*sync.Mutex`, protegido por outro mutex), para que a renovação lenta de uma pessoa
-  não trave as outras.
-- **Erros:** "nunca logou" é `spotify.ErrNoToken` (reconhecido com `errors.Is`); falha da API é `*APIError` com o status
-  (reconhecido com `errors.As`). Não embrulhe um `*APIError` com texto que esconda o tipo.
+- **Trava por usuário:** handler e coletor podem precisar renovar o token da **mesma** pessoa ao mesmo tempo; uma trava evita duas
+  renovações. Ela é **por usuário**, para que a renovação lenta de uma pessoa não trave as outras, e é feita com **canal** (não
+  `sync.Mutex`) para quem espera poder **desistir quando o `ctx` acaba** (`userlock.go`).
+- **Releitura dentro da trava:** quem consegue a vez relê o token; se outro pedido acabou de renovar, usa o novo (sem renovar duas vezes).
+- **Renovação solta do `ctx` de quem pediu**, com prazo próprio (15 s): se o pedido HTTP for cancelado no meio, abandonar a renovação
+  poderia perder o refresh token novo que o Spotify já emitiu.
+- **Erros:** "nunca logou" é `spotify.ErrNoToken` (reconhecido com `errors.Is`). Refresh token recusado pelo Spotify (`invalid_grant`:
+  a pessoa revogou o acesso) também vira `ErrNoToken` (precisa entrar de novo), preservando a causa. Falha da API é `*APIError` com o
+  status (reconhecido com `errors.As`). Não embrulhe um `*APIError` com texto que esconda o tipo.
 
 ---
 
@@ -511,14 +525,23 @@ nada. O parâmetro `after` (ms Unix do último play salvo **daquele usuário**) 
 - A cada rodada: `TokenStore.Users` → para **cada** usuário, **um por vez**: `LastPlayedAt(ctx, id)` → `RecentlyPlayed(ctx, id, after)`
   → `Add(ctx, id, plays)`.
 - A lista de usuários é **relida a cada rodada**: quem loga com o servidor ligado entra na rodada seguinte.
-- **A falha de um não para os outros:** token revogado, `429` ou erro de rede de um usuário vai para o log
-  (`collector: user <id>: ...`) e o coletor segue para o próximo. Se **listar** os usuários falhar, a rodada é pulada (nunca coleta "de
-  ninguém"). Sem ninguém logado: `collector: no users logged in yet`.
-- **Nunca derruba o programa.** A próxima rodada tenta de novo.
-- **Idempotente:** rodar duas vezes sobre os mesmos itens não duplica nada (a chave primária cuida disso).
-- Faixas **sem id** (arquivos locais do computador) são ignoradas: sem id não dá para contar.
-- Para quando o `context` é cancelado (`Ctrl+C`/`SIGTERM`), inclusive no meio da lista; o `main` espera a coleta em andamento terminar
-  (`sync.WaitGroup`) antes de fechar o banco.
+- **A falha de um não para os outros:** `429` ou erro de rede de um usuário vai para o log (`coletor: falha com "<id>": ...`) e o
+  coletor segue para o próximo. Quem está **sem login válido** (`ErrNoToken`: nunca voltou ou revogou o acesso) é pulado e contado à
+  parte (`coletor: "<id>" precisa entrar de novo`). Se **listar** os usuários falhar, a rodada é pulada (nunca coleta "de ninguém").
+  Sem ninguém logado: `coletor: no users logged in yet`.
+- **Uma linha-resumo por rodada** (`coletor: N usuário(s), N play(s) novo(s), N falha(s), N sem login válido`), e não uma por usuário.
+- **Nunca derruba o programa**, nem com **pânico**: um pânico numa goroutine derrubaria o processo inteiro (o `net/http` só protege as
+  requisições). `recoverToError` recupera, registra **com a pilha** e conta como falha daquele usuário (ou pula a rodada, se for na
+  listagem). Seguro porque o que a coleta segura (trava, transação) é liberado por `defer`.
+- **Idempotente:** só pede ao Spotify o que veio depois do último play **daquele usuário**, e mesmo que o Spotify repita faixas a chave
+  primária impede a duplicata.
+- **Dados insuficientes** (`insufficientData`, o lugar único dessa decisão): item **sem id** (arquivo local, faixa nula) ou **sem data**
+  é ignorado. Nome, artista e capa não são obrigatórios.
+- Os ids vão ao log com `%q`: um id com quebra de linha não forja uma linha falsa.
+- Liga **depois** que a porta abre (um servidor que não subiu não fica coletando). Para quando o `context` é cancelado
+  (`Ctrl+C`/`SIGTERM`), inclusive no meio da lista, sem poluir o log; o `main` cancela e **espera** a coleta em andamento
+  (`sync.WaitGroup`) antes de fechar o banco, e registra `coletor encerrado`.
+- **Limite:** mais de 50 faixas entre duas rodadas → as mais antigas se perdem (teto do Spotify por chamada).
 
 ---
 
@@ -594,7 +617,7 @@ testado com um Spotify falso.
 | Logout só do browser | `POST /logout` apaga o cookie **daquele browser**. Como a sessão é sem estado, um cookie roubado antes continua valendo até vencer (7 dias); revogar de verdade exige estado no servidor. Trocar o `SESSION_SECRET` desloga todos |
 | Sem apagar conta | Não há rota para alguém apagar os próprios dados ou revogar o token pelo sgotify; só manualmente no banco (`DELETE ... WHERE spotify_user_id = ...`) |
 | `/login` aberto | Qualquer um que alcance o servidor pode iniciar o fluxo. Não há limite de requisições em `/login` e `/callback` (o `/callback` só chama o Spotify se o `state` do cookie bater, o que limita o custo) |
-| Cota do Spotify compartilhada | Pelo que sei, o limite de uso do Spotify é **por aplicativo**, não por pessoa: um usuário abusivo pode esgotar a cota de todos. Mitigação planejada (etapa 8): limite por usuário nas rotas `/api` (`429`) e cache curto do now-playing. **Confirme o modelo de limite na documentação do Spotify** |
+| Cota do Spotify compartilhada | Pelo que sei, o limite de uso do Spotify é **por aplicativo**, não por pessoa: um usuário abusivo pode esgotar a cota de todos. Mitigação (feita na etapa 8): limite por usuário nas rotas `/api` (`429`) e cache de 2 s do now-playing. Um `429` vindo do **próprio Spotify** ainda aparece como `502` no now-playing. **Confirme o modelo de limite na documentação do Spotify** |
 | Cookie `Secure` | Liga **sozinho** quando `SPOTIFY_REDIRECT_URI` é `https://`; com HTTP local fica desligado. Front e API em domínios **diferentes** exigiriam `SameSite=None; Secure` |
 | Rede | Não exponha o servidor na internet sem HTTPS, rate limiting e revisar esta lista |
 | Token em texto no banco | Aceitável com banco local; criptografar é trabalho futuro |

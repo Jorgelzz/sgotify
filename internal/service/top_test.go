@@ -330,7 +330,7 @@ func TestWeekPassesStoreErrorsThrough(t *testing.T) {
 	}
 }
 
-// O formato JSON: só name, artist, image e plays. O ID da faixa NÃO sai (nem como
+// O formato JSON: só track, artist, image e plays (como o guide-structure §7). O ID da faixa NÃO sai (nem como
 // "TrackID": um campo exportado sem tag sairia com o nome do campo).
 func TestTrackCountJSONKeys(t *testing.T) {
 	tc := TrackCount{TrackID: "id-secreto-123", Name: "N", Artist: "A", ImageURL: "I", Plays: 3}
@@ -349,7 +349,7 @@ func TestTrackCountJSONKeys(t *testing.T) {
 		got = append(got, k)
 	}
 	slices.Sort(got)
-	if want := []string{"artist", "image", "name", "plays"}; !slices.Equal(got, want) {
+	if want := []string{"artist", "image", "plays", "track"}; !slices.Equal(got, want) {
 		t.Errorf("chaves do JSON = %v, esperado %v", got, want)
 	}
 	if strings.Contains(string(raw), "id-secreto-123") {

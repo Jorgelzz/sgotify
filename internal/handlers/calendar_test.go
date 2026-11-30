@@ -50,7 +50,7 @@ var twoDays = []service.DayTop{
 }
 
 // Mês válido: o service recebe ano e mês certos; a resposta é
-// {"month": "2026-11", "days": [{date, name, artist, image, plays}, ...]}.
+// {"month": "2026-11", "days": [{date, track, artist, image, plays}, ...]}.
 func TestCalendarValidMonth(t *testing.T) {
 	svc := &fakeCalendar{days: twoDays}
 
@@ -71,7 +71,7 @@ func TestCalendarValidMonth(t *testing.T) {
 		t.Fatalf("days = %v", body["days"])
 	}
 	first, _ := days[0].(map[string]any)
-	want := map[string]any{"date": "2026-11-05", "name": "Get Lucky", "artist": "Daft Punk", "image": "https://img/1", "plays": float64(4)}
+	want := map[string]any{"date": "2026-11-05", "track": "Get Lucky", "artist": "Daft Punk", "image": "https://img/1", "plays": float64(4)}
 	if len(first) != len(want) {
 		t.Errorf("1º dia = %v, esperado exatamente %v", first, want)
 	}
