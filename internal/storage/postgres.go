@@ -60,7 +60,7 @@ func Open(ctx context.Context, dsn string) (*sql.DB, error) {
 }
 
 // migrations é o schema, na ordem. Cada item é UM comando, para o erro do Migrate
-// dizer qual falhou. Por enquanto só os tokens; a tabela plays entra na etapa 9.
+// dizer qual falhou. Tokens (etapa 3) e plays (etapa 9).
 //
 // O id do Spotify é texto (não UUID): é uma string como "jorge.silva".
 // timestamptz guarda um INSTANTE sem ambiguidade de fuso horário.
@@ -76,6 +76,22 @@ var migrations = []struct {
 			refresh_token   text        NOT NULL,
 			expires_at      timestamptz NOT NULL,
 			updated_at      timestamptz NOT NULL DEFAULT now()
+		)`,
+	},
+	{
+		// Um play é "usuário X ouviu a faixa Y no instante Z". A chave primária
+		// composta é o que impede duplicata (o coletor relê as mesmas faixas) sem
+		// impedir que DUAS pessoas tenham o mesmo play. Ela também serve de índice
+		// para as consultas por usuário e período (o dono é a primeira coluna).
+		name: "tabela plays",
+		sql: `CREATE TABLE IF NOT EXISTS plays (
+			spotify_user_id text        NOT NULL,
+			played_at       timestamptz NOT NULL,
+			track_id        text        NOT NULL,
+			track_name      text        NOT NULL,
+			artist          text        NOT NULL,
+			album_image_url text        NOT NULL DEFAULT '',
+			PRIMARY KEY (spotify_user_id, played_at, track_id)
 		)`,
 	},
 }

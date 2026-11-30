@@ -7,9 +7,10 @@
 //	propósito: só "monta as peças e liga" (injeção de dependências). Nenhuma lógica
 //	mora aqui; ela fica em internal/.
 //
-//	VERSÃO PROVISÓRIA (etapa 5): liga configuração, banco, sessão, login, CORS, log e rotas.
-//	Ainda faltam as rotas de dados (8 a 12) e o coletor (10). A etapa 13 fecha
-//	a montagem.
+//	VERSÃO FINAL (etapa 13): liga configuração, banco, sessão, login, CORS, log, as
+//	três rotas de dados (música atual com cache, top da semana e calendário) atrás
+//	da sessão e do limite por usuário, e o coletor do histórico, com desligamento
+//	educado (Ctrl+C espera o servidor e o coletor antes de fechar o banco).
 //
 // "package main" é o que diz ao Go que isto é um PROGRAMA executável (e não uma
 // biblioteca): só o pacote main, com uma função main(), vira um binário.
@@ -23,11 +24,14 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
+	"github.com/jorgelzz/sgotify/internal/collector"
 	"github.com/jorgelzz/sgotify/internal/config"
 	"github.com/jorgelzz/sgotify/internal/handlers"
+	"github.com/jorgelzz/sgotify/internal/ratelimit"
 	"github.com/jorgelzz/sgotify/internal/server"
 	"github.com/jorgelzz/sgotify/internal/service"
 	"github.com/jorgelzz/sgotify/internal/session"
@@ -38,6 +42,22 @@ import (
 // sessionTTL é a validade do cookie de sessão. Passado esse prazo, a pessoa
 // precisa passar de novo pelo /login.
 const sessionTTL = 7 * 24 * time.Hour
+
+// nowPlayingCacheTTL é por quanto tempo a música atual de cada pessoa fica em
+// cache. O limite de uso do Spotify é do APLICATIVO (todos os usuários juntos):
+// consultas seguidas viram uma chamada só. O preço é a música aparecer com até
+// este atraso.
+const nowPlayingCacheTTL = 2 * time.Second
+
+// Limite de pedidos às rotas de dados, POR USUÁRIO: reposição de 5 pedidos por
+// segundo e rajada de até 10 de uma vez (abrir a página e disparar alguns pedidos
+// não pode ser barrado). Passou disso, 429 com Retry-After. É folgado para uso
+// humano e curto para script em loop; o cache acima já limita as chamadas ao
+// Spotify, e este limite protege o servidor e a cota do aplicativo do resto.
+const (
+	rateLimitPerSecond = 5
+	rateLimitBurst     = 10
+)
 
 // main só chama run e, se vier erro, imprime e sai com código 1.
 //
@@ -95,22 +115,51 @@ func run() error {
 		cfg.SecureCookies,
 	)
 
-	// 6. Rotas. O server.New recusa subir se faltar algum handler.
+	// 6. Música atual, com cache curto por usuário (protege a cota do Spotify).
+	nowPlaying, err := service.NewCachedNowPlaying(service.NewNowPlayingService(spotifyClient), nowPlayingCacheTTL)
+	if err != nil {
+		return err
+	}
+
+	// 7. Coletor: copia o histórico de cada pessoa que já entrou para o banco, de
+	// tempos em tempos (o Spotify só guarda as 50 últimas faixas). Aqui só é
+	// MONTADO (se faltar peça ou o intervalo for inválido, a partida falha já);
+	// ele só é ligado depois que a porta abrir (veja abaixo).
+	playStore := storage.NewPlayStore(db)
+	col, err := collector.New(spotifyClient, playStore, tokenStore, cfg.CollectInterval)
+	if err != nil {
+		return err
+	}
+
+	// 8. Limite por usuário (a chave é o usuário da sessão, nunca o IP).
+	limiter, err := ratelimit.New(rateLimitPerSecond, rateLimitBurst)
+	if err != nil {
+		return err
+	}
+
+	// 9. Rotas. O server.New recusa subir se faltar algum handler.
 	handler, err := server.New(server.Routes{
 		Health:   handlers.Health,
 		Login:    auth.Login,
 		Callback: auth.Callback,
 		Logout:   handlers.NewLogoutHandler(sessions),
 
-		NowPlaying: handlers.NowPlaying(service.NewNowPlayingService(spotifyClient)),
+		NowPlaying: handlers.NowPlaying(nowPlaying),
+		// Top da semana: calculado no histórico que o coletor guardou (só banco,
+		// nenhuma chamada ao Spotify).
+		TopWeek: handlers.TopWeek(service.NewTopService(playStore)),
+		// Calendário: o fuso (TIMEZONE) decide "em que dia" cada play aconteceu e
+		// qual é "o mês atual".
+		Calendar: handlers.Calendar(service.NewCalendarService(playStore, cfg.Timezone), cfg.Timezone),
 
-		Protect: server.RequireSession(sessions),
+		// Sessão válida primeiro, depois o limite por usuário (nesta ordem).
+		Protect: server.Protected(sessions, limiter),
 	}, cfg.CORSAllowedOrigin)
 	if err != nil {
 		return err
 	}
 
-	// 7. Servidor próprio (e não http.ListenAndServe solto): com timeout para ler
+	// 10. Servidor próprio (e não http.ListenAndServe solto): com timeout para ler
 	// os cabeçalhos (sem ele, um cliente lento segura a conexão para sempre) e com
 	// desligamento educado.
 	srv := &http.Server{
@@ -125,6 +174,24 @@ func run() error {
 		return err
 	}
 	log.Printf("sgotify ouvindo na porta %s (login: %s)", cfg.Port, cfg.RedirectURI)
+
+	// 11. Liga o coletor numa goroutine, só agora que a porta abriu.
+	//
+	// O defer abaixo vale para QUALQUER saída do run (normal ou por erro) e faz duas
+	// coisas, nesta ordem: cancela o ctx (senão o Wait esperaria para sempre se o run
+	// saísse por erro, com o Ctrl+C nunca apertado) e ESPERA a coleta em andamento
+	// terminar. Como o `defer db.Close()` foi registrado ANTES, ele roda DEPOIS: o
+	// banco só fecha quando o coletor já parou de usá-lo.
+	var background sync.WaitGroup
+	defer func() {
+		stop()
+		background.Wait()
+	}()
+	background.Go(func() {
+		col.Run(ctx)
+		log.Print("coletor encerrado")
+	})
+	log.Printf("coletor ligado: uma rodada a cada %v", cfg.CollectInterval)
 
 	// No Ctrl+C: para de aceitar conexões novas e dá até 10 s para as em andamento
 	// terminarem. O canal avisa quando o desligamento acabou, para o run esperar

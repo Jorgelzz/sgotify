@@ -12,16 +12,9 @@ import (
 	"time"
 )
 
-// testDB abre o banco de TESTE e o deixa limpo e migrado, pronto para um teste.
-//
-// SEGURANÇA: estes testes APAGAM linhas. Por isso:
-//   - a URL vem SÓ de TEST_DB_URL, no ambiente (nunca do .env, que aponta para o
-//     banco de verdade);
-//   - o teste RECUSA rodar se o nome do banco não terminar em "_test": assim um
-//     TEST_DB_URL copiado errado nunca apaga dados de verdade.
-//
-// Sem TEST_DB_URL, o teste é PULADO (go test ./... continua passando).
-func testDB(t *testing.T) *sql.DB {
+// testDSN devolve a URL do banco de TESTE (de TEST_DB_URL) depois de aplicar as
+// travas de segurança abaixo. Sem a variável, pula o teste.
+func testDSN(t *testing.T) string {
 	t.Helper()
 
 	dsn := os.Getenv("TEST_DB_URL")
@@ -35,7 +28,22 @@ func testDB(t *testing.T) *sql.DB {
 	if name := strings.TrimPrefix(u.Path, "/"); !strings.HasSuffix(name, "_test") {
 		t.Fatalf("TEST_DB_URL aponta para o banco %q, que não termina em \"_test\": recusando rodar, os testes apagam dados", name)
 	}
+	return dsn
+}
 
+// testDB abre o banco de TESTE e o deixa limpo e migrado, pronto para um teste.
+//
+// SEGURANÇA: estes testes APAGAM linhas. Por isso:
+//   - a URL vem SÓ de TEST_DB_URL, no ambiente (nunca do .env, que aponta para o
+//     banco de verdade);
+//   - o teste RECUSA rodar se o nome do banco não terminar em "_test": assim um
+//     TEST_DB_URL copiado errado nunca apaga dados de verdade.
+//
+// Sem TEST_DB_URL, o teste é PULADO (go test ./... continua passando).
+func testDB(t *testing.T) *sql.DB {
+	t.Helper()
+
+	dsn := testDSN(t)
 	ctx := context.Background()
 	db, err := Open(ctx, dsn)
 	if err != nil {
@@ -46,8 +54,8 @@ func testDB(t *testing.T) *sql.DB {
 	if err := Migrate(ctx, db); err != nil {
 		t.Fatalf("Migrate no banco de teste: %v", err)
 	}
-	if _, err := db.ExecContext(ctx, "TRUNCATE spotify_tokens"); err != nil {
-		t.Fatalf("limpando spotify_tokens: %v", err)
+	if _, err := db.ExecContext(ctx, "TRUNCATE spotify_tokens, plays"); err != nil {
+		t.Fatalf("limpando as tabelas: %v", err)
 	}
 	return db
 }
@@ -221,6 +229,47 @@ func TestMigrateCreatesTokensTableWithPrimaryKey(t *testing.T) {
 	}
 	if time.Since(updatedAt) > time.Minute || time.Until(updatedAt) > time.Minute {
 		t.Errorf("updated_at = %v, esperado algo próximo de agora", updatedAt)
+	}
+}
+
+// A tabela plays: a chave primária é (usuário, instante, faixa). É ELA que faz o
+// ON CONFLICT DO NOTHING ignorar repetições, e o dono dentro dela é o que deixa
+// duas pessoas terem o mesmo play. A capa tem valor padrão vazio.
+func TestMigrateCreatesPlaysTableWithPrimaryKey(t *testing.T) {
+	ctx := context.Background()
+	db := testDB(t)
+	if _, err := db.ExecContext(ctx, "DROP TABLE plays"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Migrate(ctx, db); err != nil {
+		t.Fatalf("Migrate devolveu erro: %v", err)
+	}
+
+	insert := `INSERT INTO plays (spotify_user_id, played_at, track_id, track_name, artist) VALUES ($1, $2, $3, 'n', 'a')`
+	at := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	if _, err := db.ExecContext(ctx, insert, "u1", at, "t1"); err != nil {
+		t.Fatalf("primeiro insert falhou: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, insert, "u1", at, "t1"); err == nil {
+		t.Error("o MESMO (usuário, instante, faixa) deveria violar a chave primária")
+	}
+	for name, args := range map[string][]any{
+		"outro usuário":  {"u2", at, "t1"},
+		"outra faixa":    {"u1", at, "t2"},
+		"outro instante": {"u1", at.Add(time.Second), "t1"},
+	} {
+		if _, err := db.ExecContext(ctx, insert, args...); err != nil {
+			t.Errorf("%s deveria poder inserir: %v", name, err)
+		}
+	}
+
+	var image string
+	if err := db.QueryRowContext(ctx, "SELECT album_image_url FROM plays WHERE spotify_user_id = 'u1' AND track_id = 't1' AND played_at = $1", at).Scan(&image); err != nil {
+		t.Fatal(err)
+	}
+	if image != "" {
+		t.Errorf("album_image_url = %q, esperado vazio por padrão", image)
 	}
 }
 
