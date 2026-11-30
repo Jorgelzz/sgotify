@@ -32,6 +32,8 @@ func testRoutes() Routes {
 		NowPlaying: marker("nowplaying"),
 		TopWeek:    marker("topweek"),
 		Calendar:   marker("calendar"),
+		Docs:       marker("docs"),
+		OpenAPI:    marker("openapi"),
 		// Aqui o Protect só deixa passar: estes testes verificam o ENCAIXE das rotas.
 		// A proteção em si é testada à parte, com o denyAll e com o RequireSession.
 		Protect: func(next http.Handler) http.Handler { return next },
@@ -69,6 +71,8 @@ func TestRoutesReachTheRightHandler(t *testing.T) {
 		{http.MethodGet, "/api/now-playing", "nowplaying"},
 		{http.MethodGet, "/api/top-week", "topweek"},
 		{http.MethodGet, "/api/calendar", "calendar"},
+		{http.MethodGet, "/docs", "docs"},
+		{http.MethodGet, "/openapi.json", "openapi"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.method+" "+tt.path, func(t *testing.T) {
@@ -214,6 +218,11 @@ func TestRouteTableMatchesExpectedProtection(t *testing.T) {
 		"GET /api/top-week": true,
 		// PROTEGIDA: o calendário é o histórico dia a dia de UMA pessoa.
 		"GET /api/calendar": true,
+		// ABERTAS de propósito: documentação não carrega dado de ninguém, e quem
+		// precisa dela ainda não fez login. (Se um dia o /docs mostrar dados reais,
+		// revise.)
+		"GET /docs":         false,
+		"GET /openapi.json": false,
 	}
 
 	got := map[string]bool{}
