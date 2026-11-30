@@ -24,6 +24,7 @@ type Routes struct {
 
 	// Rotas de dados: cada uma devolve informação de UMA pessoa e fica atrás do Protect.
 	NowPlaying http.HandlerFunc
+	TopWeek    http.HandlerFunc
 
 	// Protect envolve um handler com as exigências das rotas de dados: sessão
 	// válida e limite por usuário (o Protected). É usado SÓ nas rotas marcadas
@@ -58,6 +59,7 @@ var routeTable = []route{
 
 	// ---- rotas de dados: PROTEGIDAS (exigem sessão; o usuário vem do cookie assinado)
 	{"GET /api/now-playing", true, func(r Routes) http.HandlerFunc { return r.NowPlaying }},
+	{"GET /api/top-week", true, func(r Routes) http.HandlerFunc { return r.TopWeek }},
 }
 
 // New monta o servidor completo: o roteador (de routeTable) embrulhado nas

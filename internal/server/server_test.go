@@ -30,6 +30,7 @@ func testRoutes() Routes {
 		Callback:   marker("callback"),
 		Logout:     marker("logout"),
 		NowPlaying: marker("nowplaying"),
+		TopWeek:    marker("topweek"),
 		// Aqui o Protect só deixa passar: estes testes verificam o ENCAIXE das rotas.
 		// A proteção em si é testada à parte, com o denyAll e com o RequireSession.
 		Protect: func(next http.Handler) http.Handler { return next },
@@ -65,6 +66,7 @@ func TestRoutesReachTheRightHandler(t *testing.T) {
 		{http.MethodGet, "/callback", "callback"},
 		{http.MethodPost, "/logout", "logout"},
 		{http.MethodGet, "/api/now-playing", "nowplaying"},
+		{http.MethodGet, "/api/top-week", "topweek"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.method+" "+tt.path, func(t *testing.T) {
@@ -81,7 +83,7 @@ func TestRoutesReachTheRightHandler(t *testing.T) {
 // fim, caixa diferente, subcaminho) também não casa com nada.
 func TestUnknownPathIs404(t *testing.T) {
 	h := newTestServer(t)
-	for _, path := range []string{"/", "/nope", "/health/", "/health/x", "/login/", "/HEALTH", "/api/now-playing/", "/api/nowplaying", "/api/other", "/callback/extra", "/logout/", "/LOGOUT"} {
+	for _, path := range []string{"/", "/nope", "/health/", "/health/x", "/login/", "/HEALTH", "/api/now-playing/", "/api/nowplaying", "/api/other", "/api/top-week/", "/api/topweek", "/callback/extra", "/logout/", "/LOGOUT"} {
 		t.Run(path, func(t *testing.T) {
 			rec := serve(h, http.MethodGet, path)
 
@@ -97,7 +99,7 @@ func TestUnknownPathIs404(t *testing.T) {
 // causa do "GET " no começo do padrão.
 func TestWrongMethodIs405(t *testing.T) {
 	h := newTestServer(t)
-	for _, path := range []string{"/health", "/login", "/callback", "/api/now-playing"} {
+	for _, path := range []string{"/health", "/login", "/callback", "/api/now-playing", "/api/top-week"} {
 		for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions} {
 			t.Run(method+" "+path, func(t *testing.T) {
 				rec := serve(h, method, path)
@@ -150,6 +152,7 @@ func TestNewRejectsMissingHandlers(t *testing.T) {
 		{"sem Callback", func(r *Routes) { r.Callback = nil }, "GET /callback"},
 		{"sem Logout", func(r *Routes) { r.Logout = nil }, "POST /logout"},
 		{"sem NowPlaying", func(r *Routes) { r.NowPlaying = nil }, "GET /api/now-playing"},
+		{"sem TopWeek", func(r *Routes) { r.TopWeek = nil }, "GET /api/top-week"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -204,6 +207,8 @@ func TestRouteTableMatchesExpectedProtection(t *testing.T) {
 		// PROTEGIDA: devolve dados de UMA pessoa. Esquecer o `protected: true` aqui
 		// deixaria a música de qualquer um aberta a qualquer um.
 		"GET /api/now-playing": true,
+		// PROTEGIDA: o ranking é calculado no histórico de UMA pessoa.
+		"GET /api/top-week": true,
 	}
 
 	got := map[string]bool{}

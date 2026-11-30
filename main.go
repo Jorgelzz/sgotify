@@ -144,6 +144,9 @@ func run() error {
 		Logout:   handlers.NewLogoutHandler(sessions),
 
 		NowPlaying: handlers.NowPlaying(nowPlaying),
+		// Top da semana: calculado no histórico que o coletor guardou (só banco,
+		// nenhuma chamada ao Spotify).
+		TopWeek: handlers.TopWeek(service.NewTopService(playStore)),
 
 		// Sessão válida primeiro, depois o limite por usuário (nesta ordem).
 		Protect: server.Protected(sessions, limiter),
