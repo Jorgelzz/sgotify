@@ -1,5 +1,5 @@
-// ORDEM DE CRIAÇÃO: 5ª (Etapa 5: RequireSession) e 6ª (Etapa 6: SecurityHeaders,
-// CORS e Logger).
+// ORDEM DE CRIAÇÃO: 5ª (Etapa 5: RequireSession), 6ª (Etapa 6: SecurityHeaders,
+// CORS e Logger) e 8ª (Etapa 8: LimitPerUser e Protected).
 //
 // POR QUE EXISTE:
 //
@@ -22,9 +22,11 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/jorgelzz/sgotify/internal/ratelimit"
 	"github.com/jorgelzz/sgotify/internal/session"
 )
 
@@ -61,14 +63,99 @@ func RequireSession(sessions sessionChecker) func(http.Handler) http.Handler {
 			// cookies não participam. Usuário vazio nunca conta como logado.
 			id, ok := sessions.UserID(r)
 			if !ok || id == "" {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusUnauthorized)
-				w.Write([]byte(unauthorizedBody))
+				writeUnauthorized(w)
 				return
 			}
 			// r.Context() (e não um context novo): o que já estava lá continua.
 			next.ServeHTTP(w, r.WithContext(session.WithUser(r.Context(), id)))
 		})
+	}
+}
+
+// writeUnauthorized responde o 401 padrão. Um lugar só, para o RequireSession e o
+// LimitPerUser (que também falha fechado) nunca divergirem no corpo.
+func writeUnauthorized(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusUnauthorized)
+	w.Write([]byte(unauthorizedBody))
+}
+
+// ============================================================ LimitPerUser
+
+// userLimiter é o que o middleware precisa do limitador: "este usuário pode pedir
+// agora? Se não, daqui a quanto tempo?". Declarada AQUI, por quem consome; o
+// *ratelimit.PerUser a satisfaz sozinho, e o teste usa um brinquedo.
+type userLimiter interface {
+	Allow(userID string) (ok bool, retryAfter time.Duration)
+}
+
+// Garante, em tempo de compilação, que o limitador de verdade serve.
+var _ userLimiter = (*ratelimit.PerUser)(nil)
+
+// tooManyRequestsBody é o corpo do 429.
+const tooManyRequestsBody = `{"error":"too many requests"}` + "\n"
+
+// LimitPerUser limita quantos pedidos CADA usuário pode fazer, para uma pessoa
+// insistindo não esgotar a cota do Spotify, que é do aplicativo inteiro.
+//
+//   - Dentro do limite → o próximo handler roda.
+//   - Estourou → 429 com Retry-After (segundos inteiros, arredondado para cima,
+//     mínimo 1) e o próximo handler NÃO roda: não chega ao Spotify.
+//
+// A chave é o usuário que o RequireSession colocou no context, ou seja, o do
+// cookie ASSINADO. Nunca IP, cabeçalho ou query (qualquer um troca isso à vontade).
+// Por isso este middleware vai SEMPRE depois da sessão (veja Protected). Se, por
+// engano, vier sem usuário no context, falha FECHADO: 401, sem consultar o
+// limitador (não existe "cota de ninguém").
+//
+// Entra em pânico se l for nil: é erro de programação, melhor estourar na
+// montagem do servidor do que no meio de uma requisição.
+func LimitPerUser(l userLimiter) func(http.Handler) http.Handler {
+	if l == nil {
+		panic("server: LimitPerUser precisa de um limitador")
+	}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// UserFrom já trata usuário vazio como "sem usuário".
+			id, ok := session.UserFrom(r.Context())
+			if !ok {
+				writeUnauthorized(w)
+				return
+			}
+			if allowed, wait := l.Allow(id); !allowed {
+				// O cabeçalho vai ANTES do WriteHeader: depois dele seria ignorado.
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds(wait)))
+				w.WriteHeader(http.StatusTooManyRequests)
+				w.Write([]byte(tooManyRequestsBody))
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// retryAfterSeconds converte a espera em segundos INTEIROS (o formato do
+// Retry-After), arredondando PARA CIMA: voltar um pouco antes da hora só renderia
+// outro 429. O mínimo é 1: "0" diria "tente já".
+func retryAfterSeconds(wait time.Duration) int {
+	secs := int((wait + time.Second - 1) / time.Second)
+	return max(secs, 1)
+}
+
+// Protected junta as duas exigências das rotas de dados, NESTA ordem:
+// RequireSession (quem é você?) e depois LimitPerUser (quanto você já pediu?).
+//
+// A ordem é de segurança: um pedido sem sessão válida leva 401 e nem toca no
+// limitador, então anônimos e cookies forjados não criam entradas na memória nem
+// gastam a cota de ninguém. Este é o `Protect` que o main entrega ao server.New.
+//
+// Entra em pânico se faltar qualquer uma das peças (veja os dois construtores).
+func Protected(sessions sessionChecker, limiter userLimiter) func(http.Handler) http.Handler {
+	requireSession := RequireSession(sessions)
+	limit := LimitPerUser(limiter)
+	return func(next http.Handler) http.Handler {
+		return requireSession(limit(next))
 	}
 }
 

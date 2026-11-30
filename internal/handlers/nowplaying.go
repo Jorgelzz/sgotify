@@ -23,7 +23,10 @@ type nowPlayingAPI interface {
 }
 
 // Garante, em tempo de compilação, que o service de verdade serve.
-var _ nowPlayingAPI = (*service.NowPlayingService)(nil)
+var (
+	_ nowPlayingAPI = (*service.NowPlayingService)(nil)
+	_ nowPlayingAPI = (*service.CachedNowPlaying)(nil) // com o cache curto por usuário
+)
 
 // NowPlaying devolve o handler de GET /api/now-playing.
 //
