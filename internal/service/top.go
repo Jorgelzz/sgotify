@@ -60,6 +60,48 @@ type tally struct {
 	play  storage.Play // o play mais recente: dele vêm nome, artista e capa
 }
 
+// tallyByTrack agrupa os plays por faixa: quantas vezes, quando foi a última e o
+// play mais recente (de onde saem nome, artista e capa). Play sem TrackID é
+// ignorado. A ordem da lista devolvida NÃO significa nada (vem de um map): quem
+// usa ordena com byMostListened. Usado pelo top da semana e pelo calendário.
+func tallyByTrack(plays []storage.Play) []*tally {
+	byTrack := make(map[string]*tally)
+	for _, p := range plays {
+		if p.TrackID == "" {
+			continue
+		}
+		t, ok := byTrack[p.TrackID]
+		if !ok {
+			t = &tally{last: p.PlayedAt, play: p}
+			byTrack[p.TrackID] = t
+		}
+		t.count++
+		if p.PlayedAt.After(t.last) {
+			t.last, t.play = p.PlayedAt, p
+		}
+	}
+	out := make([]*tally, 0, len(byTrack))
+	for _, t := range byTrack {
+		out = append(out, t)
+	}
+	return out
+}
+
+// byMostListened é O critério de "mais ouvida" do sistema (top e calendário), no
+// formato que o slices.SortFunc pede (negativo = a vem antes):
+//  1. mais plays primeiro;
+//  2. empate: a tocada mais recentemente;
+//  3. empate de novo: o TrackID, para o resultado ser SEMPRE o mesmo.
+func byMostListened(a, b *tally) int {
+	if c := cmp.Compare(b.count, a.count); c != 0 {
+		return c
+	}
+	if c := b.last.Compare(a.last); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.play.TrackID, b.play.TrackID)
+}
+
 // Week devolve as `limit` faixas mais ouvidas do usuário nos últimos 7 dias.
 //
 //   - userID vazio → ErrNoUser, ANTES de qualquer consulta.
@@ -87,35 +129,8 @@ func (s *TopService) Week(ctx context.Context, userID string, limit int) ([]Trac
 		return nil, fmt.Errorf("top da semana: %w", err)
 	}
 
-	byTrack := make(map[string]*tally)
-	for _, p := range plays {
-		if p.TrackID == "" {
-			continue
-		}
-		t, ok := byTrack[p.TrackID]
-		if !ok {
-			t = &tally{last: p.PlayedAt, play: p}
-			byTrack[p.TrackID] = t
-		}
-		t.count++
-		if p.PlayedAt.After(t.last) {
-			t.last, t.play = p.PlayedAt, p
-		}
-	}
-
-	ranked := make([]*tally, 0, len(byTrack))
-	for _, t := range byTrack {
-		ranked = append(ranked, t)
-	}
-	slices.SortFunc(ranked, func(a, b *tally) int {
-		if c := cmp.Compare(b.count, a.count); c != 0 { // mais plays primeiro
-			return c
-		}
-		if c := b.last.Compare(a.last); c != 0 { // empate: o tocado há menos tempo
-			return c
-		}
-		return cmp.Compare(a.play.TrackID, b.play.TrackID) // desempate final, estável
-	})
+	ranked := tallyByTrack(plays)
+	slices.SortFunc(ranked, byMostListened)
 	if len(ranked) > limit {
 		ranked = ranked[:limit]
 	}

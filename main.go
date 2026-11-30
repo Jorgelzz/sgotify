@@ -147,6 +147,9 @@ func run() error {
 		// Top da semana: calculado no histórico que o coletor guardou (só banco,
 		// nenhuma chamada ao Spotify).
 		TopWeek: handlers.TopWeek(service.NewTopService(playStore)),
+		// Calendário: o fuso (TIMEZONE) decide "em que dia" cada play aconteceu e
+		// qual é "o mês atual".
+		Calendar: handlers.Calendar(service.NewCalendarService(playStore, cfg.Timezone), cfg.Timezone),
 
 		// Sessão válida primeiro, depois o limite por usuário (nesta ordem).
 		Protect: server.Protected(sessions, limiter),
