@@ -1,0 +1,273 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "sgotify",
+    "version": "1.0.0",
+    "description": "API que mostra, para a conta Spotify de quem está logado, a música tocando agora, as mais ouvidas da semana e o calendário do mês (música mais ouvida de cada dia).\n\n**Como testar aqui:** abra `/login` em outra aba, entre com sua conta Spotify e volte a esta página. O navegador passa a enviar o cookie de sessão `sgotify_session` sozinho, e o botão *Try it out* das rotas `/api/*` funciona. Sem login, elas respondem 401.\n\nO usuário SEMPRE vem do cookie assinado: nenhuma rota aceita `?user=` ou parecido."
+  },
+  "tags": [
+    { "name": "Sistema", "description": "Rotas abertas, sem sessão." },
+    { "name": "Login", "description": "Fluxo OAuth (PKCE) com o Spotify. Rotas abertas." },
+    { "name": "Dados", "description": "Dados da pessoa logada. Exigem sessão e têm limite de requisições por usuário." }
+  ],
+  "paths": {
+    "/health": {
+      "get": {
+        "tags": ["Sistema"],
+        "summary": "Verifica se o servidor está no ar",
+        "operationId": "health",
+        "responses": {
+          "200": {
+            "description": "O servidor responde.",
+            "content": {
+              "application/json": {
+                "schema": { "type": "object", "properties": { "status": { "type": "string", "example": "ok" } } }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/login": {
+      "get": {
+        "tags": ["Login"],
+        "summary": "Inicia o login: redireciona para o Spotify",
+        "description": "Sorteia o `state` e o verifier do PKCE, guarda os dois em cookies de vida curta (10 min, só valem para o `/callback`) e redireciona para a tela de login do Spotify. Abra esta rota no navegador (o Swagger não segue o redirecionamento de outro domínio).",
+        "operationId": "login",
+        "responses": {
+          "302": { "description": "Redireciona para a página de autorização do Spotify." },
+          "500": { "$ref": "#/components/responses/InternalPlain" }
+        }
+      }
+    },
+    "/callback": {
+      "get": {
+        "tags": ["Login"],
+        "summary": "Volta do Spotify: conclui o login e abre a sessão",
+        "description": "Chamada pelo próprio Spotify, não por você. Confere o `state` com o cookie (defesa contra CSRF), troca o `code` por token, descobre QUEM é a conta, guarda o token em nome dela e emite o cookie de sessão `sgotify_session`. Termina redirecionando para o front-end.",
+        "operationId": "callback",
+        "parameters": [
+          { "name": "code", "in": "query", "description": "Código de autorização entregue pelo Spotify.", "schema": { "type": "string" } },
+          { "name": "state", "in": "query", "description": "Valor sorteado no `/login`; precisa ser igual ao do cookie.", "schema": { "type": "string" } },
+          { "name": "error", "in": "query", "description": "Presente quando a pessoa cancelou o login no Spotify.", "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "302": {
+            "description": "Login concluído: sessão aberta e redirecionamento para o front-end.",
+            "headers": {
+              "Set-Cookie": { "description": "Cookie de sessão `sgotify_session` (HttpOnly, SameSite).", "schema": { "type": "string" } }
+            }
+          },
+          "400": { "description": "Login cancelado, expirado, `state` inválido ou `code` ausente. Corpo em texto puro.", "content": { "text/plain": { "schema": { "type": "string" } } } },
+          "500": { "$ref": "#/components/responses/InternalPlain" },
+          "502": { "description": "O Spotify não completou a troca do código ou não identificou a conta. Corpo em texto puro.", "content": { "text/plain": { "schema": { "type": "string" } } } }
+        }
+      }
+    },
+    "/logout": {
+      "post": {
+        "tags": ["Login"],
+        "summary": "Encerra a sessão (apaga o cookie)",
+        "description": "Sempre responde 204, mesmo com cookie vencido ou adulterado. É POST de propósito: um GET poderia ser disparado por qualquer página (uma imagem, um link).",
+        "operationId": "logout",
+        "responses": {
+          "204": {
+            "description": "Cookie de sessão apagado.",
+            "headers": {
+              "Set-Cookie": { "description": "`sgotify_session` vazio, com `Max-Age=0`.", "schema": { "type": "string" } }
+            }
+          }
+        }
+      }
+    },
+    "/api/now-playing": {
+      "get": {
+        "tags": ["Dados"],
+        "summary": "Música tocando agora",
+        "description": "Cache de 2 segundos por usuário. Quando nada toca, devolve só `{\"playing\": false}`.",
+        "operationId": "nowPlaying",
+        "security": [{ "sessionCookie": [] }],
+        "responses": {
+          "200": {
+            "description": "Estado atual do player.",
+            "content": {
+              "application/json": {
+                "schema": { "oneOf": [{ "$ref": "#/components/schemas/NowPlaying" }, { "$ref": "#/components/schemas/NotPlaying" }] },
+                "examples": {
+                  "tocando": { "value": { "playing": true, "track": "Sunflower", "artist": "Post Malone", "image": "https://i.scdn.co/image/abc", "progress_ms": 61000, "duration_ms": 158000 } },
+                  "parado": { "value": { "playing": false } }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" },
+          "502": { "$ref": "#/components/responses/BadGateway" }
+        }
+      }
+    },
+    "/api/top-week": {
+      "get": {
+        "tags": ["Dados"],
+        "summary": "Músicas mais ouvidas nos últimos 7 dias",
+        "description": "Conta as reproduções coletadas pelo coletor nas últimas 168 horas. Ordena por mais reproduções; empate vai para a mais recente.",
+        "operationId": "topWeek",
+        "security": [{ "sessionCookie": [] }],
+        "parameters": [
+          { "name": "limit", "in": "query", "description": "Quantas músicas devolver.", "schema": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Ranking da semana (lista vazia se não houve reproduções).",
+            "content": {
+              "application/json": {
+                "schema": { "type": "object", "required": ["tracks"], "properties": { "tracks": { "type": "array", "items": { "$ref": "#/components/schemas/TrackCount" } } } }
+              }
+            }
+          },
+          "400": { "description": "`limit` fora de 1 a 50 ou não inteiro.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" }, "example": { "error": "limit must be an integer from 1 to 50" } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" },
+          "500": { "$ref": "#/components/responses/Internal" }
+        }
+      }
+    },
+    "/api/calendar": {
+      "get": {
+        "tags": ["Dados"],
+        "summary": "Calendário do mês: a música mais ouvida de cada dia",
+        "description": "Os dias seguem o fuso configurado no servidor (`TIMEZONE`). Só aparecem dias com reprodução.",
+        "operationId": "calendar",
+        "security": [{ "sessionCookie": [] }],
+        "parameters": [
+          { "name": "month", "in": "query", "description": "Mês no formato `AAAA-MM`. Sem o parâmetro, vale o mês atual.", "schema": { "type": "string", "pattern": "^\\d{4}-(0[1-9]|1[0-2])$", "example": "2026-11" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Um item por dia com reprodução.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["month", "days"],
+                  "properties": {
+                    "month": { "type": "string", "example": "2026-11" },
+                    "days": { "type": "array", "items": { "$ref": "#/components/schemas/DayTop" } }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "description": "`month` fora do formato AAAA-MM.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" }, "example": { "error": "month must be in the format YYYY-MM" } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "429": { "$ref": "#/components/responses/TooManyRequests" },
+          "500": { "$ref": "#/components/responses/Internal" }
+        }
+      }
+    },
+    "/docs": {
+      "get": {
+        "tags": ["Sistema"],
+        "summary": "Esta página (Swagger UI)",
+        "operationId": "docsUI",
+        "responses": { "200": { "description": "Página HTML.", "content": { "text/html": { "schema": { "type": "string" } } } } }
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "tags": ["Sistema"],
+        "summary": "A especificação OpenAPI desta API",
+        "operationId": "openapiSpec",
+        "responses": { "200": { "description": "Este documento.", "content": { "application/json": { "schema": { "type": "object" } } } } }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "sessionCookie": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "sgotify_session",
+        "description": "Cookie assinado (HMAC) emitido pelo `/callback`. O navegador o envia sozinho; o Swagger não consegue defini-lo à mão, então faça o login em `/login` antes."
+      }
+    },
+    "schemas": {
+      "NowPlaying": {
+        "type": "object",
+        "required": ["playing", "track", "artist", "image", "progress_ms", "duration_ms"],
+        "properties": {
+          "playing": { "type": "boolean", "enum": [true] },
+          "track": { "type": "string" },
+          "artist": { "type": "string" },
+          "image": { "type": "string", "description": "URL da capa do álbum." },
+          "progress_ms": { "type": "integer" },
+          "duration_ms": { "type": "integer" }
+        }
+      },
+      "NotPlaying": {
+        "type": "object",
+        "required": ["playing"],
+        "properties": { "playing": { "type": "boolean", "enum": [false] } }
+      },
+      "TrackCount": {
+        "type": "object",
+        "required": ["track", "artist", "image", "plays"],
+        "properties": {
+          "track": { "type": "string" },
+          "artist": { "type": "string" },
+          "image": { "type": "string" },
+          "plays": { "type": "integer", "description": "Quantas vezes foi ouvida no período." }
+        }
+      },
+      "DayTop": {
+        "type": "object",
+        "required": ["date", "track", "artist", "image", "plays"],
+        "properties": {
+          "date": { "type": "string", "format": "date", "description": "O dia, no fuso do servidor." },
+          "track": { "type": "string" },
+          "artist": { "type": "string" },
+          "image": { "type": "string" },
+          "plays": { "type": "integer" }
+        }
+      },
+      "Error": {
+        "type": "object",
+        "required": ["error"],
+        "properties": { "error": { "type": "string" } }
+      },
+      "AuthError": {
+        "type": "object",
+        "required": ["error"],
+        "properties": {
+          "error": { "type": "string" },
+          "login_url": { "type": "string", "example": "/login" }
+        }
+      }
+    },
+    "responses": {
+      "Unauthorized": {
+        "description": "Sem sessão válida (cookie ausente, vencido ou adulterado) ou sem token do Spotify guardado. Abra `login_url`.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AuthError" }, "example": { "error": "authentication required", "login_url": "/login" } } }
+      },
+      "TooManyRequests": {
+        "description": "Limite por usuário excedido (5 req/s, rajada de 10). Espere `Retry-After` segundos.",
+        "headers": {
+          "Retry-After": { "description": "Segundos até poder tentar de novo (mínimo 1).", "schema": { "type": "integer", "minimum": 1 } }
+        },
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" }, "example": { "error": "too many requests" } } }
+      },
+      "BadGateway": {
+        "description": "Não foi possível falar com o Spotify.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" }, "example": { "error": "could not reach Spotify" } } }
+      },
+      "Internal": {
+        "description": "Erro interno (o detalhe fica só no log do servidor).",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" }, "example": { "error": "internal error" } } }
+      },
+      "InternalPlain": {
+        "description": "Erro interno. Corpo em texto puro.",
+        "content": { "text/plain": { "schema": { "type": "string" } } }
+      }
+    }
+  }
+}

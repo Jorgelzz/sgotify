@@ -30,6 +30,7 @@ import (
 
 	"github.com/jorgelzz/sgotify/internal/collector"
 	"github.com/jorgelzz/sgotify/internal/config"
+	"github.com/jorgelzz/sgotify/internal/docs"
 	"github.com/jorgelzz/sgotify/internal/handlers"
 	"github.com/jorgelzz/sgotify/internal/ratelimit"
 	"github.com/jorgelzz/sgotify/internal/server"
@@ -153,6 +154,9 @@ func run() error {
 		Calendar: handlers.Calendar(service.NewCalendarService(playStore, cfg.Timezone), cfg.Timezone),
 
 		// Sessão válida primeiro, depois o limite por usuário (nesta ordem).
+		Docs:    docs.UI,
+		OpenAPI: docs.Spec,
+
 		Protect: server.Protected(sessions, limiter),
 	}, cfg.CORSAllowedOrigin)
 	if err != nil {

@@ -226,6 +226,7 @@ local fica desligado. Ligar sozinho evita a falha silenciosa de esquecer o `Secu
 |---|---|
 | `/health`, `/login`, `/callback` | **não exigem** (`/login` e `/callback` são como se ganha a sessão) |
 | `POST /logout` | **não exige** (precisa limpar também um cookie vencido ou adulterado) |
+| `/docs`, `/openapi.json` | **não exigem** (documentação, sem dado de usuário) |
 | `/api/now-playing`, `/api/top-week`, `/api/calendar` | **exigem** |
 | Preflight `OPTIONS` | **não exige** (o browser o envia sem cookies) |
 
@@ -297,6 +298,7 @@ Só existem estas 7 rotas. Não há `GET /`; outro método na mesma URL dá `405
 | `GET /api/now-playing` | Música atual (ou `{"playing": false}`) | handler → service/nowplaying → spotify/player |
 | `GET /api/top-week?limit=10` | Top músicas dos últimos 7 dias | handler → service/top → storage |
 | `GET /api/calendar?month=2026-11` | Para cada dia do mês: música mais ouvida + capa | handler → service/calendar → storage |
+| `GET /docs`, `GET /openapi.json` | Swagger UI e a especificação OpenAPI (escrita à mão, embutida com `go:embed`; o teste do pacote `server` garante que ela documenta exatamente a `routeTable`, inclusive quem exige sessão) | internal/docs |
 
 **As três `/api/*` exigem sessão e respondem só com os dados de quem está logado.** Não existe parâmetro para escolher o usuário; se o
 cliente mandar `?user=...`, é ignorado.

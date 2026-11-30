@@ -27,6 +27,11 @@ type Routes struct {
 	TopWeek    http.HandlerFunc
 	Calendar   http.HandlerFunc
 
+	// Documentação (Swagger UI e a especificação OpenAPI). Abertas: não carregam
+	// dado de ninguém.
+	Docs    http.HandlerFunc
+	OpenAPI http.HandlerFunc
+
 	// Protect envolve um handler com as exigências das rotas de dados: sessão
 	// válida e limite por usuário (o Protected). É usado SÓ nas rotas marcadas
 	// como protegidas. Se alguma rota
@@ -62,6 +67,10 @@ var routeTable = []route{
 	{"GET /api/now-playing", true, func(r Routes) http.HandlerFunc { return r.NowPlaying }},
 	{"GET /api/top-week", true, func(r Routes) http.HandlerFunc { return r.TopWeek }},
 	{"GET /api/calendar", true, func(r Routes) http.HandlerFunc { return r.Calendar }},
+
+	// ---- documentação: ABERTA de propósito (nenhum dado de usuário passa por aqui)
+	{"GET /docs", false, func(r Routes) http.HandlerFunc { return r.Docs }},
+	{"GET /openapi.json", false, func(r Routes) http.HandlerFunc { return r.OpenAPI }},
 }
 
 // New monta o servidor completo: o roteador (de routeTable) embrulhado nas

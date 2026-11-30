@@ -19,7 +19,7 @@
 ## 0. Status
 
 **Etapas 0 a 13 concluídas** (novembro de 2026): login, sessão, música atual (com cache e limite por usuário), coletor do histórico,
-top da semana e calendário, com desligamento educado. Falta só a verificação com uma **segunda conta** (veja a etapa 13 do
+top da semana e calendário, com desligamento educado, e a documentação interativa em `/docs` (Swagger UI). Falta só a verificação com uma **segunda conta** (veja a etapa 13 do
 [build-guide.md](build-guide.md)) e os estudos listados como "fora de propósito".
 
 ### Recomeço do zero
@@ -111,6 +111,8 @@ Só existem estas 6 (não há `GET /`: a API não serve front-end).
 | `GET /api/now-playing` | Música atual **de quem está logado** | **sim** |
 | `GET /api/top-week?limit=10` | Top músicas dos últimos 7 dias **de quem está logado** | **sim** |
 | `GET /api/calendar?month=2026-11` | Música mais ouvida de cada dia do mês **de quem está logado** | **sim** |
+| `GET /docs` | Documentação interativa (Swagger UI) de todas as rotas | não (não carrega dado de ninguém) |
+| `GET /openapi.json` | A especificação OpenAPI que alimenta o `/docs` | não (idem) |
 
 Sem sessão válida, as rotas `/api/*` respondem `401` com o caminho do login. Formatos de resposta e regras (como o "dia" é calculado,
 o que é empate) estão no [guide-structure.md](guide-structure.md#7-rotas-e-formatos).
