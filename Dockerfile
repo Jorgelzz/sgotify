@@ -1,5 +1,4 @@
-# Ajuste GO_VERSION para a mesma versao declarada no seu go.mod
-ARG GO_VERSION=1.23
+ARG GO_VERSION=1.26.1
 
 FROM golang:${GO_VERSION}-alpine AS build
 WORKDIR /src
