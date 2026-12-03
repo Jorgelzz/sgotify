@@ -101,13 +101,14 @@ Regras de estudo:
 
 ## 3. Rotas
 
-Só existem estas 6 (não há `GET /`: a API não serve front-end).
+Só existem estas 9 (não há `GET /`: a API não serve front-end).
 
 | Rota | O que faz | Precisa de sessão? |
 |---|---|---|
 | `GET /health` | Servidor vivo | não |
 | `GET /login` | Inicia o login com o Spotify | não (é como se consegue a sessão) |
 | `GET /callback` | Conclui o login e leva de volta ao front-end | não (idem) |
+| `POST /logout` | Encerra a sessão **deste browser** (apaga o cookie) | não (precisa limpar até cookie vencido) |
 | `GET /api/now-playing` | Música atual **de quem está logado** | **sim** |
 | `GET /api/top-week?limit=10` | Top músicas dos últimos 7 dias **de quem está logado** | **sim** |
 | `GET /api/calendar?month=2026-11` | Música mais ouvida de cada dia do mês **de quem está logado** | **sim** |

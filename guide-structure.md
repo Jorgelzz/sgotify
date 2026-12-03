@@ -287,7 +287,7 @@ registra método, caminho, status e duração, e **nunca a query string** (no `/
 
 ## 7. Rotas e formatos
 
-Só existem estas 7 rotas. Não há `GET /`; outro método na mesma URL dá `405` (a sintaxe `"GET /caminho"` do Go 1.22+ cuida disso).
+Só existem estas 9 rotas. Não há `GET /`; outro método na mesma URL dá `405` (a sintaxe `"GET /caminho"` do Go 1.22+ cuida disso).
 
 | Rota | O que faz | Camadas |
 |---|---|---|
@@ -308,13 +308,13 @@ cliente mandar `?user=...`, é ignorado.
 | `/api/now-playing` | `{"playing":true,"track","artist","image","progress_ms","duration_ms"}`; nada tocando **ou pausado**: só `{"playing":false}`. Cache de 2 s por usuário | `401` sem sessão ou sem token do Spotify; `502` se o Spotify falhar |
 | `/api/top-week?limit=10` | `{"tracks":[{"track","artist","image","plays"}]}`; `limit` padrão 10, máximo 50; empate → a tocada mais recentemente | `400` se `limit` não for inteiro de 1 a 50; `500` se o banco falhar |
 | `/api/calendar?month=2026-11` | `{"month":"2026-11","days":[{"date","track","artist","image","plays"}]}`; dias sem plays **não aparecem**; sem `month`, vale o mês atual no fuso configurado | `400` se `month` não for `AAAA-MM`; `500` se o banco falhar |
+| `/callback` | `302` para `FRONTEND_URL` | `400` (login cancelado, cookies/state/code inválidos), `502` (Spotify falhou), `500`; texto simples |
+| `POST /logout` | `204` sem corpo, com `Set-Cookie` que apaga a sessão (também com cookie vencido ou adulterado) | `405` se não for `POST` |
 
 **Limite por usuário nas `/api/*`:** 5 pedidos por segundo, com rajada de 10. Passou disso: `429` com `{"error":"too many requests"}` e
 `Retry-After` (segundos inteiros, arredondado para cima, mínimo 1). A ordem é **sessão primeiro, limite depois** (`server.Protected`):
 anônimos e cookies forjados levam `401` sem tocar no limitador. A chave é o usuário do cookie assinado, nunca o IP. O limitador vive em
 memória: vale para um processo só.
-| `/callback` | `302` para `FRONTEND_URL` | `400` (login cancelado, cookies/state/code inválidos), `502` (Spotify falhou), `500`; texto simples |
-| `POST /logout` | `204` sem corpo, com `Set-Cookie` que apaga a sessão (também com cookie vencido ou adulterado) | `405` se não for `POST` |
 
 Corpos de erro da API: `{"error":"..."}`. Detalhes internos vão só para o log. Listas vazias saem como `[]`, nunca `null`. IDs internos
 (ex.: `track_id`) não vazam nas respostas.
@@ -393,6 +393,8 @@ sgotify/
     │   └── middleware.go           SecurityHeaders, CORS, Logger, RequireSession, LimitPerUser, Protected
     ├── ratelimit/
     │   └── ratelimit.go            balde de fichas por usuário (golang.org/x/time/rate)
+    ├── docs/
+    │   └── docs.go, openapi.json   Swagger UI (/docs) e especificação OpenAPI embutida
     ├── handlers/                   (HTTP ⇄ Go)
     │   ├── json.go                 writeJSON, erros padronizados, usuário do context
     │   ├── health.go, auth.go, nowplaying.go, top.go, calendar.go
