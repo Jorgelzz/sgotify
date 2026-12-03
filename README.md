@@ -9,7 +9,7 @@
 
 > Este é um **projeto de estudo**: o objetivo é aprender Go construindo uma API de verdade, **entendendo cada peça**,
 > e não entregar um produto. Cada arquivo começa explicando **por que existe** e **em que ordem foi criado**, cada função
-> tem comentário, e quase tudo tem teste.
+> tem comentário, e quase tudo tem teste. <- This was hell, but without a doubt the most fun thing to do
 >
 > Aqui está o **escopo** (o que é e o que não é este projeto), o **roteiro** de construção e como rodar.
 > O **como funciona por dentro** (arquitetura, fluxos, dados, decisões) está em **[guide-structure.md](guide-structure.md)**.
