@@ -1,0 +1,30 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: sgotify
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?defina DB_PASSWORD no .env}
+      POSTGRES_DB: sgotify
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sgotify -d sgotify"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  app:
+    build: .
+    env_file: .env
+    environment:
+      # Sobrescreve o DB_URL do .env: dentro do compose o host do banco e "db", nao localhost
+      DB_URL: postgres://sgotify:${DB_PASSWORD}@db:5432/sgotify?sslmode=disable
+    ports:
+      # Mantem 127.0.0.1:8080 porque o Spotify so aceita esse redirect URI (localhost nao serve)
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  pgdata:
