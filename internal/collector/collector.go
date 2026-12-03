@@ -44,12 +44,17 @@ var (
 	_ userLister = (*storage.TokenStore)(nil)
 )
 
+// defaultIdleInterval é o tempo de espera para verificar de novo se alguém fez
+// login quando o servidor sobe ainda sem nenhum usuário no banco.
+const defaultIdleInterval = 5 * time.Minute
+
 // Collector copia o histórico recente de cada usuário para o banco.
 type Collector struct {
-	api      historyAPI
-	store    storage.Store
-	users    userLister
-	interval time.Duration
+	api          historyAPI
+	store        storage.Store
+	users        userLister
+	interval     time.Duration
+	idleInterval time.Duration
 }
 
 // New monta o coletor. Recusa o que o faria falhar mais tarde, na partida: peça
@@ -62,7 +67,13 @@ func New(api historyAPI, store storage.Store, users userLister, interval time.Du
 	if interval <= 0 {
 		return nil, fmt.Errorf("collector: o intervalo precisa ser maior que zero, recebi %v", interval)
 	}
-	return &Collector{api: api, store: store, users: users, interval: interval}, nil
+	return &Collector{
+		api:          api,
+		store:        store,
+		users:        users,
+		interval:     interval,
+		idleInterval: defaultIdleInterval,
+	}, nil
 }
 
 // Collect copia para o banco o que há de novo no histórico de UM usuário e devolve
@@ -215,12 +226,65 @@ func (c *Collector) collectAllAndLog(ctx context.Context) {
 		len(users), added, failed, noLogin)
 }
 
-// Run coleta NA HORA e depois a cada intervalo, até o ctx ser cancelado. Bloqueia:
-// quem chama o põe numa goroutine e espera ele voltar antes de fechar o banco.
+// hasUsers verifica se existe pelo menos um usuário logado no banco.
+func (c *Collector) hasUsers(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	users, err := c.listUsers(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Printf("coletor: não consegui verificar usuários logados: %v", err)
+		}
+		return false
+	}
+	return len(users) > 0
+}
+
+// waitForUsers aguarda até existir pelo menos um usuário logado, verificando a
+// cada idleInterval (5 min por padrão) com um timer antes de ativar o coletor.
+// Devolve false se o ctx for cancelado enquanto espera.
+func (c *Collector) waitForUsers(ctx context.Context) bool {
+	if c.hasUsers(ctx) {
+		return true
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+
+	log.Printf("coletor: nenhum usuário logado; nova verificação em %v", c.idleInterval)
+	timer := time.NewTimer(c.idleInterval)
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-timer.C:
+			if c.hasUsers(ctx) {
+				return true
+			}
+			if ctx.Err() != nil {
+				return false
+			}
+			log.Printf("coletor: nenhum usuário logado; nova verificação em %v", c.idleInterval)
+			timer.Reset(c.idleInterval)
+		}
+	}
+}
+
+// Run verifica primeiro se há algum usuário logado (se não houver, espera em
+// ciclos de 5 min até alguém entrar), coleta NA HORA e depois a cada intervalo,
+// até o ctx ser cancelado. Bloqueia: quem chama o põe numa goroutine e espera ele
+// voltar antes de fechar o banco.
 //
 // O time.Ticker não acumula: se uma rodada demorar mais que o intervalo, as batidas
 // perdidas são descartadas (não vira uma fila de rodadas atrasadas).
 func (c *Collector) Run(ctx context.Context) {
+	if !c.waitForUsers(ctx) {
+		return
+	}
+
 	c.collectAllAndLog(ctx)
 
 	ticker := time.NewTicker(c.interval)

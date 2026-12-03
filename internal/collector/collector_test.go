@@ -923,3 +923,66 @@ func TestRunWithACancelledContextCollectsNothing(t *testing.T) {
 		t.Errorf("nada deveria rodar (Users=%d, Spotify=%d)", users.callCount(), api.callCount())
 	}
 }
+
+func TestHasUsers(t *testing.T) {
+	captureLog(t)
+	api, store := newHistory(), newPlays()
+
+	t.Run("sem usuários", func(t *testing.T) {
+		c := newCollector(t, api, store, &fakeUsers{}, time.Minute)
+		if c.hasUsers(context.Background()) {
+			t.Error("hasUsers = true, esperado false")
+		}
+	})
+	t.Run("com usuário logado", func(t *testing.T) {
+		c := newCollector(t, api, store, &fakeUsers{ids: []string{ana}}, time.Minute)
+		if !c.hasUsers(context.Background()) {
+			t.Error("hasUsers = false, esperado true")
+		}
+	})
+	t.Run("erro ao listar usuários", func(t *testing.T) {
+		c := newCollector(t, api, store, &fakeUsers{err: errBoom}, time.Minute)
+		if c.hasUsers(context.Background()) {
+			t.Error("hasUsers = true em erro, esperado false")
+		}
+	})
+}
+
+// Se o servidor subir sem ninguém logado, o Run aguarda pelo timer curto
+// (idleInterval) e, assim que o primeiro usuário fizer login, ativa o coletor sem
+// esperar o intervalo cheio de coleta (ex.: 20 min).
+func TestRunWaitsForFirstUserBeforeActivating(t *testing.T) {
+	captureLog(t)
+	api, store, users := newHistory(), newPlays(), &fakeUsers{}
+	api.setItems(ana, item(t0, "t1"))
+	c := newCollector(t, api, store, users, time.Hour)
+	c.idleInterval = 5 * time.Millisecond
+
+	startRun(t, c)
+	waitFor(t, "pelo menos 2 verificações sem usuários", func() bool { return users.callCount() >= 2 })
+	if api.callCount() != 0 {
+		t.Fatalf("o Spotify não deveria ser chamado sem usuários, foi %d vez(es)", api.callCount())
+	}
+
+	users.add(ana)
+	waitFor(t, "ativar o coletor após o primeiro login", func() bool { return len(store.all(ana)) == 1 })
+}
+
+// Cancelar o ctx enquanto aguarda o timer do primeiro usuário também encerra na hora.
+func TestRunStopsWhileWaitingForFirstUser(t *testing.T) {
+	captureLog(t)
+	api, store, users := newHistory(), newPlays(), &fakeUsers{}
+	c := newCollector(t, api, store, users, time.Hour)
+	c.idleInterval = time.Hour
+
+	cancel, done := startRun(t, c)
+	waitFor(t, "a verificação inicial de usuários", func() bool { return users.callCount() == 1 })
+
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("o Run não parou ao cancelar o ctx durante a espera por usuários")
+	}
+}
