@@ -1,0 +1,42 @@
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: sgotify
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?defina DB_PASSWORD no .env}
+      POSTGRES_DB: sgotify
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sgotify -d sgotify"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  sgotify-app:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      # Sobrescreve o DB_URL do .env: dentro do compose o host do banco e "db", nao localhost
+      DB_URL: postgres://sgotify:${DB_PASSWORD}@db:5432/sgotify?sslmode=disable
+    ports:
+      - "127.0.0.1:9089:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - internal
+      - proxy
+
+volumes:
+  pgdata:
+
+networks:
+  internal:
+  proxy:
+    external: true
+    name: pdf-split_default

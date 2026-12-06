@@ -20,8 +20,8 @@ services:
       # Sobrescreve o DB_URL do .env: dentro do compose o host do banco e "db", nao localhost
       DB_URL: postgres://sgotify:${DB_PASSWORD}@db:5432/sgotify?sslmode=disable
     ports:
-      # Mantem 127.0.0.1:8080 porque o Spotify so aceita esse redirect URI (localhost nao serve)
-      - "127.0.0.1:8080:8080"
+      # Mantem 127.0.0.1:8080 por padrao (local); na VPS pode definir APP_PORT=9089 no .env
+      - "127.0.0.1:${APP_PORT:-8080}:8080"
     depends_on:
       db:
         condition: service_healthy
